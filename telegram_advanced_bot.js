@@ -139,6 +139,41 @@ function loadPinnedTokens() {
   }
 }
 
+// User medium preference for TNPSC: { chatId: 'Tamil' | 'English' }
+const userMediums = new Map();
+
+function saveUserMediums() {
+  try {
+    const data = JSON.stringify(Array.from(userMediums.entries()), null, 2);
+    fs.writeFileSync('user_mediums.json', data, 'utf8');
+  } catch (err) {
+    console.error('Error saving user mediums:', err.message);
+  }
+}
+
+function loadUserMediums() {
+  try {
+    if (fs.existsSync('user_mediums.json')) {
+      const data = fs.readFileSync('user_mediums.json', 'utf8');
+      const entries = JSON.parse(data);
+      for (const [key, val] of entries) userMediums.set(key, val);
+      console.log(`🌐 Loaded TNPSC medium preferences for ${userMediums.size} users.`);
+    }
+  } catch (err) {
+    console.error('Error loading user mediums:', err.message);
+  }
+}
+
+function getUserMedium(chatId) {
+  // TNPSC defaults to 'Tamil' for Tamil Medium students
+  return userMediums.get(chatId) || 'Tamil';
+}
+
+function setUserMedium(chatId, medium) {
+  userMediums.set(chatId, medium);
+  saveUserMediums();
+}
+
 let cachedTokenStatus = null;
 let lastCheckTime = 0;
 
@@ -702,6 +737,7 @@ loadUsers();
 loadStats();
 loadBookmarks();
 loadPinnedTokens();
+loadUserMediums();
 loadTokenStats();
 loadExamDates();
 loadFlashcards();
@@ -1699,6 +1735,13 @@ STRICT OPTION & CORRECT ANSWER FORMATTING RULES:
    - C = (A) is true, but (R) is false.
    - D = (A) is false, but (R) is true.
 5. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly match the option key containing the true fact AND MUST MATCH the explanation!
+${examCatalog.examKey === 'TNPSC' ? `
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+CRITICAL REQUIREMENT FOR TNPSC (TAMIL MEDIUM):
+All questions, all 4 options, explanations, and tricks MUST be 100% EXCLUSIVELY written in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students.
+Strictly follow official TNPSC exam standards (தமிழ்நாடு அரசு பணியாளர் தேர்வாணையம்).
+Do NOT use English words in question, options, or explanations.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━` : ''}
 
 OUTPUT FORMAT — STRICT JSON ONLY. No markdown. Start with { immediately.
 {
@@ -1717,13 +1760,17 @@ OUTPUT FORMAT — STRICT JSON ONLY. No markdown. Start with { immediately.
       "pyqTag": "${examCatalog.name} ${year} PYQ | Similar to ${examCatalog.name} ${year} | High Frequency Topic"
     }
   ]
-}`;
+}
+`;
 }
 
 function getPyqUserPrompt(examCatalog, year, section, subject, count, batchIndex = 0) {
   const seed = `PYQ_USER_${year}_${batchIndex}_${Math.random().toString(36).substring(2, 6)}`;
+  const tamilDirective = examCatalog.examKey === 'TNPSC'
+    ? '\nMANDATORY: Generate all questions, options, and explanations 100% in authentic TAMIL (தமிழ் மொழி) for Tamil Medium students based on Samacheer Kalvi syllabus.'
+    : '';
   return `Generate EXACTLY ${count} MCQs simulating the OFFICIAL ${examCatalog.name} ${year} exam paper.
-Section: "${section}" | Subject: ${subject} | Year: ${year}
+Section: "${section}" | Subject: ${subject} | Year: ${year}${tamilDirective}
 Unique seed for this batch: [${seed}]
 
 MANDATORY:
@@ -2159,7 +2206,7 @@ SECTION RULES — General Awareness / General Knowledge:
 • Cover ALL GK pillars: Indian History (Ancient/Medieval/Modern), Indian Polity & Constitution, Geography (India + World), Indian Economy, Science & Technology, Current Affairs (2024-2025), Awards & Honours, Sports, Books & Authors, National/International Organizations, Environment & Ecology.
 • FOR SSC: 40% from NCERT 6-12 core facts. 30% from actual SSC PYQs 2010-2025. 30% Expected 2025-26.
 • FOR RRB: 35% Railway-specific GK (zones, history, ministers, records). 35% Science basics. 30% Current Affairs.
-• FOR TNPSC: 50% Tamil Nadu specific (Sangam Literature, Thirukkural, TN history, TN geography, Tamil leaders: Periyar, Kamarajar, MGR, Ambedkar in TN context). 30% National GK. 20% Current Affairs.
+• FOR TNPSC: Generate 100% in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students. 50% Tamil Nadu specific (Sangam Literature, Thirukkural, TN history, TN geography, Tamil leaders: Periyar, Kamarajar, MGR, Ambedkar in TN context, Unit 8, Unit 9). 30% National GK based on Samacheer Kalvi textbooks. 20% Current Affairs.
 • Question types (MUST cover all): Direct Facts, Year-based, Statement-correct/incorrect (3 statements), Assertion-Reason, Match the Following, Chronological Order.
 • All distractors must be HIGHLY PLAUSIBLE — names or years close to the correct answer. NEVER use obviously wrong options.`,
 
@@ -2299,9 +2346,12 @@ OUTPUT FORMAT — STRICT JSON ONLY. NO markdown. START with { immediately.
 
 function getMockExamUserPrompt(exam, section, subject, count, patternInfo, batchIndex = 0) {
   const seed2 = Date.now().toString(36) + `_u${batchIndex}_` + Math.random().toString(36).substring(2, 7);
+  const tamilDirective = exam === 'TNPSC'
+    ? '\nMANDATORY: Generate all questions, all 4 options, and explanations 100% in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students based on Samacheer Kalvi syllabus.'
+    : '';
 
   return `Generate EXACTLY ${count} OFFICIAL FULL MOCK EXAM questions for:
-Exam: ${exam} | Section: "${section}" | Subject: ${subject}
+Exam: ${exam} | Section: "${section}" | Subject: ${subject}${tamilDirective}
 Seed for uniqueness: [${seed2}]
 
 STRICT RULES:
@@ -2478,7 +2528,9 @@ async function generateMockSectionQuestions(exam, section, subject, count, patte
     questions: allQuestions.slice(0, count),
     modelUsed: Array.from(modelUsedSet).join(', ') || 'AI Mock Engine'
   };
-} function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = "") {
+}
+
+function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = "", medium = 'Tamil') {
   const isCurrentAffairs = (subject || '').toLowerCase().includes('current affairs');
   const yearRange = isCurrentAffairs ? '2024 to 2026' : '2000 to 2026';
   const isBankSetBased = isBankSetBasedHelper(exam, topic);
@@ -2493,7 +2545,22 @@ async function generateMockSectionQuestions(exam, section, subject, count, patte
       specificGuidance = `• BANK EXAM STANDARD: High-speed conceptual and practical questions for ${subject}.`;
     }
   } else if (exam === 'TNPSC') {
-    specificGuidance = `• TNPSC STANDARD: Include Tamil Nadu history, culture, Thirukkural, Sangam literature, state geography, freedom movement in TN, and general studies.`;
+    if (medium === 'Tamil') {
+      specificGuidance = `
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+CRITICAL REQUIREMENT FOR TNPSC (TAMIL MEDIUM STUDENTS):
+Generate ALL questions, options (optionA, optionB, optionC, optionD), explanations, and mnemonics 100% EXCLUSIVELY in authentic TAMIL LANGUAGE (தமிழ் மொழி).
+1. "question": Must be in pure, grammatically correct Tamil script adhering strictly to TNPSC standard (தமிழ்நாடு அரசு பணியாளர் தேர்வாணையம்).
+2. "optionA", "optionB", "optionC", "optionD": All 4 options MUST be in Tamil.
+3. "explanation": Comprehensive, high-yield explanation in Tamil (✅ சரியான விடை: [காரணம்]. ❌ மற்ற விருப்பங்கள்: [காரணம்]).
+4. "trick": Practical mnemonic/memory shortcut in Tamil (நினைவு குறிப்பு).
+5. "pyqTag": "டி.என்.பி.எஸ்.சி (TNPSC) முந்தைய ஆண்டு வினாத்தாள் தரம்".
+Syllabus standard: Tamil Nadu State Board (சமச்சீர் கல்வி / Samacheer Kalvi) 6th to 12th standard textbooks, Thirukkural (பொருளுரை), Tamil literature (சங்க காலம் முதல் இக்காலம் வரை), Tamil Nadu freedom movement, and Unit 8 & Unit 9.
+Do NOT use English words or English alphabets in question text, options, or explanations.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
+    } else {
+      specificGuidance = `• TNPSC STANDARD (ENGLISH MEDIUM): Include Tamil Nadu history, culture, Thirukkural, Sangam literature, state geography, freedom movement in TN, Unit 8, Unit 9, and general studies based on Samacheer Kalvi.`;
+    }
   } else if (exam === 'RRB') {
     specificGuidance = `• RRB STANDARD: Focus on NCERT science (Physics, Chemistry, Biology), Indian Railways facts, geography, and general awareness.`;
   } else if (exam === 'JE') {
@@ -2543,10 +2610,14 @@ JSON FORMAT:
       "pyqTag": "${exam} Exam Standard"
     }
   ]
-}`;
+}
+`;
 }
 
-function getUserPrompt(exam, subject, topic, count, pastedText = null, seed = "") {
+function getUserPrompt(exam, subject, topic, count, pastedText = null, seed = "", medium = 'Tamil') {
+  if (exam === 'TNPSC' && medium === 'Tamil') {
+    return `Generate EXACTLY ${count} official-standard TNPSC MCQs 100% in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students for topic: "${topic}" (${subject}). Seed: [${seed}]. Return strict JSON with exactly ${count} questions entirely in Tamil.`;
+  }
   return `Generate EXACTLY ${count} official-standard ${exam} MCQs for topic: "${topic}" (${subject}). Seed: [${seed}]. Return strict JSON with exactly ${count} questions.`;
 }
 
@@ -2554,7 +2625,7 @@ function getUserPrompt(exam, subject, topic, count, pastedText = null, seed = ""
 /**
  * Generate questions using Gemini API (with multiple model version fallbacks)
  */
-async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pastedText = null, customSeed = null) {
+async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
   const geminiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
   if (!geminiKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
@@ -2578,8 +2649,8 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
       const response = await axios.post(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
         {
-          systemInstruction: { parts: [{ text: getSystemPrompt(exam, subject, topic, count, pastedText, seed) }] },
-          contents: [{ role: 'user', parts: [{ text: getUserPrompt(exam, subject, topic, count, pastedText, seed) }] }],
+          systemInstruction: { parts: [{ text: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) }] },
+          contents: [{ role: 'user', parts: [{ text: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }] }],
           generationConfig: {
             responseMimeType: 'application/json',
             temperature: 0.7,
@@ -2622,7 +2693,7 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
 /**
  * Generate questions using ChatGPT API
  */
-async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pastedText = null, customSeed = null) {
+async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
   const openaiKey = process.env.OPENAI_API_KEY || OPENAI_API_KEY;
   if (!openaiKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
@@ -2637,8 +2708,8 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
           model: model,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed) },
-            { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed) }
+            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+            { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
           ]
         },
         {
@@ -2678,20 +2749,20 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
 /**
  * Generate questions with Groq API
  */
-async function generateQuestionsWithGroq(topic, exam, subject, count = 10, pastedText = null, customSeed = null) {
+async function generateQuestionsWithGroq(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
   const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
   if (!groqKey) return null;
   const seed = customSeed || Date.now().toString(36);
-  const models = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
+  // Put qwen/qwen3.8-27b first as it produces excellent Tamil and English JSON output
+  const models = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
   for (const model of models) {
     try {
       console.log(`Trying Groq model: ${model}...`);
       const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
         model,
-        response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed) },
-          { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed) }
+          { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+          { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
         ],
         max_tokens: 3500,
         temperature: 0.7
@@ -2720,7 +2791,7 @@ async function generateQuestionsWithGroq(topic, exam, subject, count = 10, paste
 /**
  * Generate questions using OpenRouter API
  */
-async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10, pastedText = null, customSeed = null) {
+async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
   const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
   if (!openrouterKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
@@ -2741,8 +2812,8 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
           model: model,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed) },
-            { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed) }
+            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+            { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
           ]
         },
         {
@@ -2784,11 +2855,11 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
 /**
  * Generate a single set/batch of questions with resilient multi-model failover
  */
-async function generateSingleSetQuestions(topic, exam, subject, count = 5, pastedText = null, batchIndex = 0) {
+async function generateSingleSetQuestions(topic, exam, subject, count = 5, pastedText = null, batchIndex = 0, medium = 'Tamil') {
   const seed = Date.now().toString(36) + `_b${batchIndex}_` + Math.random().toString(36).substring(2, 7);
 
-  console.log(`[Set ${batchIndex + 1}] Attempting Gemini AI for ${count} question(s)...`);
-  let geminiResult = await generateQuestionsWithGemini(topic, exam, subject, count, pastedText, seed);
+  console.log(`[Set ${batchIndex + 1}] Attempting Gemini AI for ${count} question(s) (Medium: ${medium})...`);
+  let geminiResult = await generateQuestionsWithGemini(topic, exam, subject, count, pastedText, seed, medium);
   if (geminiResult && geminiResult.questions && geminiResult.questions.length > 0) {
     console.log(`[Set ${batchIndex + 1}] ✅ Gemini successful.`);
     return {
@@ -2799,21 +2870,21 @@ async function generateSingleSetQuestions(topic, exam, subject, count = 5, paste
   }
 
   console.log(`[Set ${batchIndex + 1}] ⚠️ Gemini unavailable. Falling back to Groq...`);
-  const groqResult = await generateQuestionsWithGroq(topic, exam, subject, count, pastedText, seed);
+  const groqResult = await generateQuestionsWithGroq(topic, exam, subject, count, pastedText, seed, medium);
   if (groqResult && groqResult.questions && groqResult.questions.length > 0) {
     console.log(`[Set ${batchIndex + 1}] ✅ Groq successful.`);
     return groqResult;
   }
 
   console.log(`[Set ${batchIndex + 1}] ⚠️ Groq unavailable. Falling back to OpenRouter...`);
-  const openRouterResult = await generateQuestionsWithOpenRouter(topic, exam, subject, count, pastedText, seed);
+  const openRouterResult = await generateQuestionsWithOpenRouter(topic, exam, subject, count, pastedText, seed, medium);
   if (openRouterResult && openRouterResult.questions && openRouterResult.questions.length > 0) {
     console.log(`[Set ${batchIndex + 1}] ✅ OpenRouter successful.`);
     return openRouterResult;
   }
 
   console.log(`[Set ${batchIndex + 1}] ⚠️ OpenRouter unavailable. Falling back to ChatGPT...`);
-  const chatGptResult = await generateQuestionsWithChatGPT(topic, exam, subject, count, pastedText, seed);
+  const chatGptResult = await generateQuestionsWithChatGPT(topic, exam, subject, count, pastedText, seed, medium);
   if (chatGptResult && chatGptResult.questions && chatGptResult.questions.length > 0) {
     console.log(`[Set ${batchIndex + 1}] ✅ ChatGPT successful.`);
     return chatGptResult;
@@ -2827,7 +2898,7 @@ async function generateSingleSetQuestions(topic, exam, subject, count = 5, paste
  * Set-by-set batch generation to prevent AI timeouts/truncation when users request large question counts.
  * Breaks total requested count into 5-question sets and combines them seamlessly.
  */
-async function generateQuestions(topic, exam, subject, count = 10, pastedText = null, onProgress = null, chatId = null) {
+async function generateQuestions(topic, exam, subject, count = 10, pastedText = null, onProgress = null, chatId = null, medium = 'Tamil') {
   const BATCH_SIZE = 5;
   const totalBatches = Math.ceil(count / BATCH_SIZE);
 
@@ -2836,80 +2907,7 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
   let modelsUsedSet = new Set();
   let remaining = count;
 
-  console.log(`🚀 Starting set-by-set generation for total ${count} question(s) in ${totalBatches} set(s)...`);
-
-  for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
-    if (chatId && topicInput.get(chatId)?.cancelled) {
-      console.log(`🛑 Generation cancelled by user ${chatId} before set ${batchIndex + 1}`);
-      return null;
-    }
-
-    const currentBatchCount = Math.min(BATCH_SIZE, remaining);
-
-    if (onProgress) {
-      onProgress(allQuestions.length, count, batchIndex + 1, totalBatches);
-    }
-
-    const batchResult = await generateSingleSetQuestions(topic, exam, subject, currentBatchCount, pastedText, batchIndex);
-
-    if (chatId && topicInput.get(chatId)?.cancelled) {
-      console.log(`🛑 Generation cancelled by user ${chatId} during set ${batchIndex + 1}`);
-      return null;
-    }
-
-    if (batchResult && batchResult.questions && batchResult.questions.length > 0) {
-      allQuestions.push(...batchResult.questions);
-      remaining -= batchResult.questions.length;
-
-      if (batchResult.modelUsed) {
-        modelsUsedSet.add(batchResult.modelUsed);
-      }
-      if (batchResult.tokenUsage) {
-        combinedTokenUsage.promptTokens += (batchResult.tokenUsage.promptTokens || 0);
-        combinedTokenUsage.completionTokens += (batchResult.tokenUsage.completionTokens || 0);
-        combinedTokenUsage.totalTokens += (batchResult.tokenUsage.totalTokens || 0);
-      }
-
-      if (onProgress) {
-        onProgress(allQuestions.length, count, batchIndex + 1, totalBatches);
-      }
-    } else {
-      console.warn(`⚠️ Set ${batchIndex + 1}/${totalBatches} returned no questions.`);
-      if (allQuestions.length === 0) {
-        return null;
-      }
-      break;
-    }
-  }
-
-  if (allQuestions.length === 0) {
-    console.log('❌ All AI models failed across all sets.');
-    return null;
-  }
-
-  const modelUsed = Array.from(modelsUsedSet).join(', ') || 'AI Assistant';
-
-  return {
-    questions: allQuestions.slice(0, count),
-    modelUsed,
-    tokenUsage: combinedTokenUsage
-  };
-}
-
-/**
- * Set-by-set batch generation to prevent AI timeouts/truncation when users request large question counts.
- * Breaks total requested count into 5-question sets and combines them seamlessly.
- */
-async function generateQuestions(topic, exam, subject, count = 10, pastedText = null, onProgress = null, chatId = null) {
-  const BATCH_SIZE = 5;
-  const totalBatches = Math.ceil(count / BATCH_SIZE);
-
-  let allQuestions = [];
-  let combinedTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-  let modelsUsedSet = new Set();
-  let remaining = count;
-
-  console.log(`🚀 Starting set-by-set generation for total ${count} question(s) in ${totalBatches} set(s)...`);
+  console.log(`🚀 Starting set-by-set generation for total ${count} question(s) in ${totalBatches} set(s) (Medium: ${medium})...`);
 
   for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
     // Check for user cancellation before starting batch
@@ -2924,7 +2922,7 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
       onProgress(allQuestions.length, count, batchIndex + 1, totalBatches);
     }
 
-    const batchResult = await generateSingleSetQuestions(topic, exam, subject, currentBatchCount, pastedText, batchIndex);
+    const batchResult = await generateSingleSetQuestions(topic, exam, subject, currentBatchCount, pastedText, batchIndex, medium);
 
     // Check cancellation again right after API call completes
     if (chatId && topicInput.get(chatId)?.cancelled) {
@@ -2988,13 +2986,15 @@ function getGlowProgressBar(percent) {
   return `<b>⟨ ${core}${spark}${aura} ⟩  ${percent}%</b>`;
 }
 
-async function generateQuestionsWithAnimation(chatId, topic, exam, subject, count, pastedText = null) {
+async function generateQuestionsWithAnimation(chatId, topic, exam, subject, count, pastedText = null, medium = null) {
   // Ensure we have a cancellation entry
   if (!topicInput.has(chatId)) {
     topicInput.set(chatId, { cancelled: false, topic });
   } else {
     topicInput.get(chatId).cancelled = false;
   }
+
+  const targetMedium = medium || (exam === 'TNPSC' ? getUserMedium(chatId) : 'English');
 
   let progressPercent = 0;
   let statusDetail = 'Manifesting your test path...';
@@ -3059,7 +3059,8 @@ async function generateQuestionsWithAnimation(chatId, topic, exam, subject, coun
     (completedQs, totalQs, bNum, bTotal) => {
       updateUI(completedQs, totalQs, bNum, bTotal);
     },
-    chatId
+    chatId,
+    targetMedium
   );
 
   clearInterval(animInterval);
@@ -3252,15 +3253,17 @@ function getQuickExamKeyboard() {
   return {
     inline_keyboard: [
       [{ text: '🎖️ SSC', callback_data: 'qp_exam_SSC' }, { text: '🚂 RRB', callback_data: 'qp_exam_RRB' }],
-      [{ text: '🏛️ TNPSC', callback_data: 'qp_exam_TNPSC' }, { text: '🏦 Bank', callback_data: 'qp_exam_Bank' }],
+      [{ text: '🏛️ TNPSC (தமிழ்)', callback_data: 'qp_exam_TNPSC' }, { text: '🏦 Bank', callback_data: 'qp_exam_Bank' }],
       [{ text: '⚙️ JE', callback_data: 'qp_exam_JE' }],
       [{ text: '🔙 Back', callback_data: 'main_menu' }]
     ]
   };
 }
 
-function getQuickSubjectKeyboard(exam) {
-  const subjects = EXAM_SUBJECTS[exam] || [];
+function getQuickSubjectKeyboard(exam, medium = 'Tamil') {
+  const subjects = (exam === 'TNPSC' && medium === 'Tamil')
+    ? TNPSC_SUBJECTS_TAMIL
+    : (EXAM_SUBJECTS[exam] || []);
   const keyboard = [];
   for (let i = 0; i < subjects.length; i += 2) {
     const row = [{ text: subjects[i], callback_data: `qp_subj_${i}` }];
@@ -3271,9 +3274,12 @@ function getQuickSubjectKeyboard(exam) {
   return { inline_keyboard: keyboard };
 }
 
-function getSettingsKeyboard() {
+function getSettingsKeyboard(chatId = null) {
+  const tnpscMed = chatId ? getUserMedium(chatId) : 'Tamil';
+  const medLabel = tnpscMed === 'Tamil' ? '🔴 தமிழ் வழி (Tamil)' : '🔵 English';
   return {
     inline_keyboard: [
+      [{ text: `🌐 TNPSC Medium: ${medLabel}`, callback_data: 'toggle_tnpsc_medium' }],
       [{ text: '🔍 Check Connections', callback_data: 'test_connections' }],
       [{ text: '🔗 Update Notion Key', callback_data: 'update_notion_key' }],
       [{ text: '🆔 Update Notion ID', callback_data: 'update_notion_id' }],
@@ -3368,8 +3374,24 @@ const BANK_TOPICS = {
   ]
 };
 
-function getSubjectKeyboard(exam) {
-  const subjects = EXAM_SUBJECTS[exam] || [];
+const TNPSC_SUBJECTS_TAMIL = [
+  'பொதுத் தமிழ் (General Tamil)',
+  'திருக்குறள் & தமிழ் பண்பாடு (Unit 8)',
+  'தமிழக வளர்ச்சி நிர்வாகம் (Unit 9)',
+  'இந்திய வரலாறு மற்றும் பண்பாடு (History)',
+  'இந்திய தேசிய இயக்கம் (INM)',
+  'இந்திய ஆட்சியியல் (Polity)',
+  'இந்தியப் பொருளாதாரம் (Economy)',
+  'புவியியல் (Geography)',
+  'திறனறிவும் மனக்கணக்கும் (Aptitude/Maths)',
+  'பொது அறிவியல் (General Science)',
+  'நடப்பு நிகழ்வுகள் (Current Affairs)'
+];
+
+function getSubjectKeyboard(exam, medium = 'Tamil') {
+  const subjects = (exam === 'TNPSC' && medium === 'Tamil')
+    ? TNPSC_SUBJECTS_TAMIL
+    : (EXAM_SUBJECTS[exam] || []);
   const keyboard = [];
   // Chunk subjects into rows of 2
   for (let i = 0; i < subjects.length; i += 2) {
@@ -4956,7 +4978,7 @@ Please enter the number of Sets (e.g., 1, 2, 3).
     input.count = count;
 
     if (input.mode === 'take_now' || input.mode === 'paster') {
-      const result = await generateQuestionsWithAnimation(chatId, input.topic, input.exam, input.subject, count, input.pastedText);
+      const result = await generateQuestionsWithAnimation(chatId, input.topic, input.exam, input.subject, count, input.pastedText, input.medium);
 
       if (!result) {
         topicInput.delete(chatId);
@@ -4999,6 +5021,7 @@ Please enter the number of Sets (e.g., 1, 2, 3).
       subject: input.subject,
       topic: input.topic,
       count: input.count,
+      medium: input.medium || getUserMedium(chatId),
       scheduledFor: scheduledDate,
       status: 'scheduled'
     });
@@ -5265,13 +5288,27 @@ Keep it strictly under 250 words, encouraging and clear!`;
 
     // Settings
     if (data === 'settings') {
-      bot.editMessageText('⚙️ <b>Bot Settings</b>\n\nManage your API keys and configuration here:', {
+      bot.editMessageText('⚙️ <b>Bot Settings</b>\n\nManage your API keys, TNPSC Medium, and configuration here:', {
         chat_id: chatId,
         message_id: query.message.message_id,
         parse_mode: 'HTML',
-        reply_markup: getSettingsKeyboard()
+        reply_markup: getSettingsKeyboard(chatId)
       });
       bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    // Toggle TNPSC Medium (Tamil <-> English)
+    if (data === 'toggle_tnpsc_medium') {
+      const current = getUserMedium(chatId);
+      const next = current === 'Tamil' ? 'English' : 'Tamil';
+      setUserMedium(chatId, next);
+      const nextLabel = next === 'Tamil' ? '🔴 தமிழ் வழி (Tamil Medium)' : '🔵 English Medium';
+      bot.answerCallbackQuery(query.id, `TNPSC பயிற்று மொழி மாற்றப்பட்டது:\n${nextLabel}`, { show_alert: true });
+      bot.editMessageReplyMarkup(getSettingsKeyboard(chatId), {
+        chat_id: chatId,
+        message_id: query.message.message_id
+      }).catch(() => {});
       return;
     }
 
@@ -5421,6 +5458,34 @@ Keep it strictly under 250 words, encouraging and clear!`;
       if (!input) return;
 
       input.exam = exam;
+
+      if (exam === 'TNPSC') {
+        const savedMedium = getUserMedium(chatId);
+        bot.editMessageText(
+          `🏛️ <b>TNPSC தேர்வு — பயிற்று மொழி (Medium of Study)</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+          `தமிழ் வழி மாணவர்களுக்கான தேர்வு விருப்பம்:\n` +
+          `<i>(Select Medium for TNPSC Question Generation):</i>\n\n` +
+          `• <b>🔴 தமிழ் வழி (Tamil Medium):</b> சமச்சீர் கல்வி வினாக்கள், விடைகள், மற்றும் விளக்கம் 100% தமிழில்.\n` +
+          `• <b>🔵 English Medium:</b> Questions, options & explanations in English.\n\n` +
+          `<i>(தற்போதைய இயல்புநிலை: ${savedMedium === 'Tamil' ? '🔴 தமிழ் வழி (Tamil Medium)' : '🔵 English Medium'})</i>`,
+          {
+            chat_id: chatId,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '🔴 தமிழ் வழி (Tamil Medium)', callback_data: 'tnpsc_med_Tamil' }],
+                [{ text: '🔵 English Medium', callback_data: 'tnpsc_med_English' }],
+                [{ text: '🔙 Back to Exams', callback_data: input.mode === 'schedule' ? 'schedule_test' : (input.mode === 'paster' ? 'paster' : 'take_test') }]
+              ]
+            }
+          }
+        );
+        bot.answerCallbackQuery(query.id);
+        return;
+      }
+
+      input.medium = 'English';
       input.step = 2; // Move to Subject Selection step
 
       bot.editMessageText(`Selected Exam: <b>${exam}</b>\n\nNow, select a <b>Subject</b>:`, {
@@ -5433,13 +5498,38 @@ Keep it strictly under 250 words, encouraging and clear!`;
       return;
     }
 
+    // TNPSC Medium selection callback
+    if (data.startsWith('tnpsc_med_')) {
+      const medium = data.replace('tnpsc_med_', '');
+      setUserMedium(chatId, medium);
+
+      const input = topicInput.get(chatId);
+      if (!input) return;
+
+      input.medium = medium;
+      input.step = 2; // Move to Subject Selection step
+
+      const medLabel = medium === 'Tamil' ? '🔴 தமிழ் வழி (Tamil Medium)' : '🔵 English Medium';
+      bot.editMessageText(`Selected Exam: <b>TNPSC (${medLabel})</b>\n\nபாடத்தைத் தேர்ந்தெடுக்கவும் (Select Subject):`, {
+        chat_id: chatId,
+        message_id: query.message.message_id,
+        parse_mode: 'HTML',
+        reply_markup: getSubjectKeyboard('TNPSC', medium)
+      });
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
     // Subject selection
     if (data.startsWith('subj_')) {
       const index = parseInt(data.split('_')[1]);
       const input = topicInput.get(chatId);
       if (!input || !input.exam) return;
 
-      const subject = EXAM_SUBJECTS[input.exam][index];
+      const subjectList = (input.exam === 'TNPSC' && input.medium === 'Tamil')
+        ? TNPSC_SUBJECTS_TAMIL
+        : (EXAM_SUBJECTS[input.exam] || []);
+      const subject = subjectList[index];
       input.subject = subject;
 
       if (input.exam === 'Bank') {
@@ -5459,7 +5549,10 @@ Keep it strictly under 250 words, encouraging and clear!`;
         });
       } else {
         input.step = 3; // Move to Topic Input step (via message)
-        bot.editMessageText(`Selected Subject: <b>${subject}</b>\n\nNow, please type and send the specific <b>Topic</b> you want to generate questions for:`, {
+        const promptMsg = (input.exam === 'TNPSC' && input.medium === 'Tamil')
+          ? `தேர்ந்தெடுக்கப்பட்ட பாடம்: <b>${subject}</b>\n\nஇப்போது, வினாக்கள் உருவாக்க வேண்டிய <b>தலைப்பை (Topic)</b> தட்டச்சு செய்து அனுப்பவும் (எ.கா. திருக்குறள், சிந்து சமவெளி, முகலாயர்கள், 10th Maths, முதலியன):`
+          : `Selected Subject: <b>${subject}</b>\n\nNow, please type and send the specific <b>Topic</b> you want to generate questions for:`;
+        bot.editMessageText(promptMsg, {
           chat_id: chatId,
           message_id: query.message.message_id,
           parse_mode: 'HTML'
@@ -5849,10 +5942,12 @@ Status: <b>${schedule.status.toUpperCase()}</b>
 
     if (data.startsWith('qp_exam_')) {
       const exam = data.replace('qp_exam_', '');
-      topicInput.set(chatId, { exam, mode: 'quick', step: 'qp_subject' });
-      bot.editMessageText(`⚡ <b>Quick Practice</b> — ${exam}\n\nPick a subject (or Random):`, {
+      const medium = exam === 'TNPSC' ? getUserMedium(chatId) : 'English';
+      topicInput.set(chatId, { exam, medium, mode: 'quick', step: 'qp_subject' });
+      const medNote = (exam === 'TNPSC' && medium === 'Tamil') ? ' (🔴 தமிழ் வழி)' : '';
+      bot.editMessageText(`⚡ <b>Quick Practice</b> — ${exam}${medNote}\n\nPick a subject (or Random):`, {
         chat_id: chatId, message_id: query.message.message_id,
-        parse_mode: 'HTML', reply_markup: getQuickSubjectKeyboard(exam)
+        parse_mode: 'HTML', reply_markup: getQuickSubjectKeyboard(exam, medium)
       });
       bot.answerCallbackQuery(query.id);
       return;
@@ -5862,24 +5957,32 @@ Status: <b>${schedule.status.toUpperCase()}</b>
       const input = topicInput.get(chatId);
       if (!input || !input.exam) { bot.answerCallbackQuery(query.id); return; }
 
-      const subjects = EXAM_SUBJECTS[input.exam] || [];
+      const chosenMed = input.medium || (input.exam === 'TNPSC' ? getUserMedium(chatId) : 'English');
+      const subjectList = (input.exam === 'TNPSC' && chosenMed === 'Tamil')
+        ? TNPSC_SUBJECTS_TAMIL
+        : (EXAM_SUBJECTS[input.exam] || []);
+
       let subject;
       if (data === 'qp_subj_random') {
-        subject = subjects[Math.floor(Math.random() * subjects.length)];
+        subject = subjectList[Math.floor(Math.random() * subjectList.length)];
       } else {
         const idx = parseInt(data.replace('qp_subj_', ''));
-        subject = subjects[idx];
+        subject = subjectList[idx];
       }
 
       // Use subject name as the topic for quick practice
       const topic = subject;
       topicInput.delete(chatId);
 
-      bot.editMessageText(`⚡ <b>Quick Practice</b>\n📚 ${subject} — ${input.exam}\n\n🌟 <b>Generating 5 questions instantly...</b>`, {
+      const genMsg = (input.exam === 'TNPSC' && chosenMed === 'Tamil')
+        ? `⚡ <b>Quick Practice</b>\n📚 ${subject} — ${input.exam} (தமிழ் வழி)\n\n🌟 <b>5 வினாக்கள் உடனடியாக உருவாக்கப்படுகின்றன...</b>`
+        : `⚡ <b>Quick Practice</b>\n📚 ${subject} — ${input.exam}\n\n🌟 <b>Generating 5 questions instantly...</b>`;
+
+      bot.editMessageText(genMsg, {
         chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML'
       });
 
-      const result = await generateQuestionsWithAnimation(chatId, topic, input.exam, subject, 5);
+      const result = await generateQuestionsWithAnimation(chatId, topic, input.exam, subject, 5, null, chosenMed);
       if (!result) return;
       const { questions, modelUsed } = result;
 
@@ -6333,7 +6436,9 @@ cron.schedule('* * * * *', async () => {
         schedule.topic,
         schedule.exam,
         schedule.subject,
-        schedule.count || 10
+        schedule.count || 10,
+        null,
+        schedule.medium || getUserMedium(chatId)
       );
 
       if (!result || !result.questions || result.questions.length === 0) {

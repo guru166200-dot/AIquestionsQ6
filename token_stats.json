@@ -1,20 +1,20 @@
 {
-  "totalPromptTokens": 7544,
-  "totalCompletionTokens": 10905,
-  "totalTokens": 24137,
-  "totalRequests": 6,
+  "totalPromptTokens": 12125,
+  "totalCompletionTokens": 15757,
+  "totalTokens": 33570,
+  "totalRequests": 12,
   "lastTestTokens": {
-    "promptTokens": 1279,
-    "completionTokens": 1776,
-    "totalTokens": 3055,
-    "model": "Gemini (gemini-2.0-flash)"
+    "promptTokens": 1017,
+    "completionTokens": 718,
+    "totalTokens": 1735,
+    "model": "Gemini (gemini-3.5-flash-lite)"
   },
   "byModel": {
     "gemini": {
-      "requests": 6,
-      "promptTokens": 7544,
-      "completionTokens": 10905,
-      "totalTokens": 24137
+      "requests": 12,
+      "promptTokens": 12125,
+      "completionTokens": 15757,
+      "totalTokens": 33570
     },
     "groq": {
       "requests": 0,
