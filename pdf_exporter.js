@@ -30,6 +30,10 @@ function findBrowserExecutable() {
   return null;
 }
 
+function escapeCssString(str) {
+  return String(str || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ');
+}
+
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
   return String(str)
@@ -72,6 +76,30 @@ function formatStemHtml(rawText) {
 }
 
 /**
+ * Format explanation lines cleanly, separating ✅ / ❌ reasoning clauses onto aligned rows.
+ */
+function formatExplanationHtml(rawExp) {
+  const text = String(rawExp || '').trim().replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  if (!text) return '';
+
+  // Split inline "✅ Correct: ... ❌ A wrong: ..." blocks onto clean separate lines
+  const normalized = text
+    .replace(/\s+(?=[✅❌])/g, '\n')
+    .replace(/\n+/g, '\n');
+
+  const lines = normalized.split('\n').map(l => l.trim()).filter(Boolean);
+  return lines.map(line => {
+    if (line.startsWith('✅')) {
+      return `<div class="exp-line exp-right"><span class="exp-mark exp-mark-ok">✓</span><span>${escapeHtml(line.replace(/^✅\s*/, ''))}</span></div>`;
+    }
+    if (line.startsWith('❌')) {
+      return `<div class="exp-line exp-wrong"><span class="exp-mark exp-mark-no">×</span><span>${escapeHtml(line.replace(/^❌\s*/, ''))}</span></div>`;
+    }
+    return `<div class="exp-line">${escapeHtml(line)}</div>`;
+  }).join('');
+}
+
+/**
  * Decide whether 4 options fit cleanly in a 2x2 grid or need a 1-column vertical list.
  */
 function shouldUseTwoColumnOptions(q) {
@@ -103,9 +131,12 @@ function buildQuestionsHtml({
   generatedAt = new Date()
 }) {
   const isExamMode = mode === 'exam';
-  const safeTitle = escapeHtml(title || topic || `${exam || 'ExamVault'} Question Bank`);
-  const safeExam = escapeHtml(exam || 'General');
-  const safeSubject = escapeHtml(subject || 'Mixed Subjects');
+  const rawTitle = String(title || topic || `${exam || 'ExamVault'} Question Bank`);
+  const rawExam = String(exam || 'General');
+  const rawSubject = String(subject || 'Mixed Subjects');
+  const safeTitle = escapeHtml(rawTitle);
+  const safeExam = escapeHtml(rawExam);
+  const safeSubject = escapeHtml(rawSubject);
   const safeTopic = escapeHtml(topic || title || 'Practice Set');
   const safeModel = escapeHtml(modelUsed || 'ExamVault AI');
   const dateStr = new Date(generatedAt).toLocaleDateString('en-IN', {
@@ -133,6 +164,15 @@ function buildQuestionsHtml({
     }
   }
 
+  // Precompute section question counts for section headers
+  const sectionCounts = new Map();
+  for (const q of questions) {
+    const secName = q.sectionName || (q.subject && q.subject !== subject ? q.subject : null);
+    if (secName) {
+      sectionCounts.set(secName, (sectionCounts.get(secName) || 0) + 1);
+    }
+  }
+
   let lastSection = null;
   const questionBlocksHtml = questions.map((q, idx) => {
     const qNum = idx + 1;
@@ -142,10 +182,14 @@ function buildQuestionsHtml({
     const secName = q.sectionName || (q.subject && q.subject !== subject ? q.subject : null);
     if (secName && secName !== lastSection) {
       lastSection = secName;
+      const secCount = sectionCounts.get(secName) || 0;
       prefixHtml += `
         <div class="section-banner">
-          <span class="section-dot"></span>
-          <span>Section: ${escapeHtml(secName)}</span>
+          <div class="section-banner-left">
+            <span class="section-dot"></span>
+            <span>Section: ${escapeHtml(secName)}</span>
+          </div>
+          ${secCount > 0 ? `<span class="section-count-pill">${secCount} Question${secCount === 1 ? '' : 's'}</span>` : ''}
         </div>`;
     }
 
@@ -184,6 +228,7 @@ function buildQuestionsHtml({
 
     const diffLabel = escapeHtml(q.difficulty || 'Medium');
     const diffClass = getDifficultyBadgeClass(q.difficulty);
+    const typeBadge = q.type ? `<span class="meta-pill pill-type">${escapeHtml(q.type)}</span>` : '';
     const pyqBadge = q.pyqTag ? `<span class="meta-pill pill-pyq">${escapeHtml(q.pyqTag)}</span>` : '';
 
     let solutionHtml = '';
@@ -193,42 +238,22 @@ function buildQuestionsHtml({
       solutionHtml = `
         <div class="solution-box">
           <div class="solution-header">
-            <span class="answer-pill">Correct Answer: Option ${escapeHtml(correctKey)}</span>
+            <span class="answer-pill">✓ Correct Answer: Option ${escapeHtml(correctKey)}</span>
           </div>
-          ${expText ? `<div class="solution-exp">${formatStemHtml(expText)}</div>` : ''}
+          ${expText ? `<div class="solution-exp">${formatExplanationHtml(expText)}</div>` : ''}
           ${trickText ? `<div class="solution-trick"><strong>Shortcut / Tip:</strong> ${escapeHtml(trickText)}</div>` : ''}
         </div>`;
     }
 
-    if (prefixHtml) {
-      const ctxLen = contextRanges.has(idx) ? contextRanges.get(idx).text.length : 0;
-      const wrapClass = ctxLen <= 600 ? 'lead-group' : 'lead-group-flow';
-      return `<div class="${wrapClass}">${prefixHtml}
+    const qNumFormatted = `Q${qNum}`;
+    const cardHtml = `
       <article class="question-card">
         <div class="q-top">
           <div class="q-left">
-            <span class="q-num">Q${qNum}</span>
+            <span class="q-num">${qNumFormatted}</span>
           </div>
           <div class="q-tags">
-            ${pyqBadge}
-            <span class="meta-pill ${diffClass}">${diffLabel}</span>
-          </div>
-        </div>
-        <div class="q-stem">${formatStemHtml(q.question)}</div>
-        <div class="options-wrap ${useGrid ? 'options-grid' : 'options-stack'}">
-          ${optionsHtml}
-        </div>
-        ${solutionHtml}
-      </article></div>`;
-    }
-
-    return `
-      <article class="question-card">
-        <div class="q-top">
-          <div class="q-left">
-            <span class="q-num">Q${qNum}</span>
-          </div>
-          <div class="q-tags">
+            ${typeBadge}
             ${pyqBadge}
             <span class="meta-pill ${diffClass}">${diffLabel}</span>
           </div>
@@ -239,6 +264,14 @@ function buildQuestionsHtml({
         </div>
         ${solutionHtml}
       </article>`;
+
+    if (prefixHtml) {
+      const ctxLen = contextRanges.has(idx) ? contextRanges.get(idx).text.length : 0;
+      const wrapClass = ctxLen <= 600 ? 'lead-group' : 'lead-group-flow';
+      return `<div class="${wrapClass}">${prefixHtml}${cardHtml}</div>`;
+    }
+
+    return cardHtml;
   }).join('');
 
   // Compact Answer Key Matrix (always included at end in Exam Mode; also handy summary in Study Mode)
@@ -276,7 +309,7 @@ function buildQuestionsHtml({
               <span class="sol-qnum">Q${idx + 1}</span>
               <span class="answer-pill">Answer: ${correctKey}${correctText ? ` — ${correctText}` : ''}</span>
             </div>
-            ${expText ? `<div class="sol-row-body">${formatStemHtml(expText)}</div>` : '<div class="sol-row-body muted">No explanation provided.</div>'}
+            ${expText ? `<div class="sol-row-body">${formatExplanationHtml(expText)}</div>` : '<div class="sol-row-body muted">No explanation provided.</div>'}
             ${trickText ? `<div class="solution-trick"><strong>Shortcut / Tip:</strong> ${escapeHtml(trickText)}</div>` : ''}
           </div>`;
       }).join('')}
@@ -290,20 +323,40 @@ function buildQuestionsHtml({
 <style>
   @page {
     size: A4;
-    margin: 14mm 13mm 16mm 13mm;
+    margin: 16mm 13mm 16mm 13mm;
+    @top-left {
+      content: "EXAMVAULT • ${escapeCssString(rawTitle.slice(0, 48))}";
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-size: 7.8pt;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+      color: #64748b;
+    }
+    @top-right {
+      content: "${escapeCssString(rawExam)} • ${escapeCssString(modeLabel)}";
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-size: 7.8pt;
+      color: #64748b;
+    }
     @bottom-left {
-      content: "ExamVault • ${safeExam.replace(/"/g, '')} • ${safeSubject.replace(/"/g, '')}";
-      font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif;
-      font-size: 8.5pt;
+      content: "ExamVault AI • ${escapeCssString(rawSubject)}";
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-size: 8.2pt;
       color: #64748b;
     }
     @bottom-right {
       content: "Page " counter(page) " of " counter(pages);
-      font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif;
-      font-size: 8.5pt;
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-size: 8.2pt;
       font-weight: 600;
-      color: #475569;
+      color: #334155;
     }
+  }
+
+  @page :first {
+    margin-top: 13mm;
+    @top-left { content: none; }
+    @top-right { content: none; }
   }
 
   * {
@@ -313,29 +366,36 @@ function buildQuestionsHtml({
   }
 
   body {
-    font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans', Arial, sans-serif;
+    font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Noto Sans', Arial, sans-serif;
     font-size: 10pt;
-    line-height: 1.5;
+    line-height: 1.52;
     color: #0f172a;
     background: #ffffff;
+    font-variant-numeric: tabular-nums;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
 
   /* Title / Cover Banner */
   .doc-header {
-    border: 1.5px solid #c7d2fe;
+    border: 1px solid #c7d2fe;
     border-radius: 10px;
     overflow: hidden;
     margin-bottom: 14px;
     background: #ffffff;
     break-inside: avoid;
+    box-shadow: 0 2px 6px rgba(30, 27, 75, 0.06);
+  }
+
+  .doc-accent-strip {
+    height: 4px;
+    background: linear-gradient(90deg, #4f46e5 0%, #06b6d4 50%, #10b981 100%);
   }
 
   .doc-banner {
-    background: linear-gradient(135deg, #1e1b4b 0%, #3730a3 55%, #4f46e5 100%);
+    background: linear-gradient(135deg, #1e1b4b 0%, #312e81 55%, #4338ca 100%);
     color: #ffffff;
-    padding: 14px 18px;
+    padding: 13px 18px 14px 18px;
   }
 
   .brand-row {
@@ -347,24 +407,52 @@ function buildQuestionsHtml({
     text-transform: uppercase;
     color: #c7d2fe;
     font-weight: 700;
-    margin-bottom: 5px;
+    margin-bottom: 6px;
+  }
+
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .brand-logo {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 8pt;
+    font-weight: 800;
+    color: #ffffff;
+    letter-spacing: 0;
   }
 
   .mode-chip {
     background: rgba(255, 255, 255, 0.16);
-    border: 1px solid rgba(255, 255, 255, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.3);
     color: #ffffff;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
-    font-size: 7.5pt;
-    letter-spacing: 0.4px;
+    font-size: 7.4pt;
+    letter-spacing: 0.5px;
   }
 
   .doc-title {
-    font-size: 15.5pt;
+    font-size: 16pt;
     font-weight: 700;
     line-height: 1.25;
     color: #ffffff;
+  }
+
+  .doc-subtitle {
+    margin-top: 3px;
+    font-size: 8.8pt;
+    color: #e0e7ff;
+    font-weight: 400;
   }
 
   .meta-bar {
@@ -384,12 +472,12 @@ function buildQuestionsHtml({
   }
 
   .meta-label {
-    font-size: 7.2pt;
+    font-size: 7pt;
     text-transform: uppercase;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.55px;
     color: #64748b;
-    font-weight: 600;
-    margin-bottom: 1px;
+    font-weight: 700;
+    margin-bottom: 2px;
   }
 
   .meta-value {
@@ -397,6 +485,29 @@ function buildQuestionsHtml({
     font-weight: 600;
     color: #1e293b;
     word-break: break-word;
+  }
+
+  .candidate-bar {
+    display: grid;
+    grid-template-columns: 1.8fr 1fr 1fr;
+    gap: 10px;
+    padding: 7px 12px;
+    background: #ffffff;
+    border-top: 1px dashed #cbd5e1;
+    font-size: 8.5pt;
+    color: #475569;
+  }
+
+  .candidate-field {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+
+  .candidate-line {
+    flex: 1;
+    border-bottom: 1px solid #94a3b8;
+    height: 12px;
   }
 
   /* Section Banner */
@@ -408,15 +519,33 @@ function buildQuestionsHtml({
   .section-banner {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
-    background: #eef2ff;
+    background: linear-gradient(90deg, #eef2ff 0%, #f8fafc 100%);
+    border: 1px solid #e0e7ff;
     border-left: 4px solid #4338ca;
     color: #1e1b4b;
     font-weight: 700;
-    font-size: 10.5pt;
+    font-size: 10.2pt;
     padding: 7px 12px;
-    border-radius: 0 6px 6px 0;
+    border-radius: 0 7px 7px 0;
     margin: 14px 0 10px 0;
+  }
+
+  .section-banner-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .section-count-pill {
+    font-size: 7.8pt;
+    font-weight: 600;
+    color: #4338ca;
+    background: #ffffff;
+    border: 1px solid #c7d2fe;
+    padding: 1.5px 8px;
+    border-radius: 999px;
   }
 
   .section-dot {
@@ -456,9 +585,10 @@ function buildQuestionsHtml({
 
   /* Question Card */
   .question-card {
-    border: 1px solid #e2e8f0;
+    border: 1px solid #cbd5e1;
+    border-left: 3.5px solid #4338ca;
     border-radius: 8px;
-    padding: 11px 13px;
+    padding: 11px 14px;
     margin-bottom: 11px;
     background: #ffffff;
     break-inside: avoid;
@@ -469,7 +599,7 @@ function buildQuestionsHtml({
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
   }
 
   .q-num {
@@ -485,17 +615,25 @@ function buildQuestionsHtml({
 
   .q-tags {
     display: flex;
-    gap: 6px;
+    gap: 5px;
     align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 
   .meta-pill {
     display: inline-block;
-    font-size: 7.5pt;
+    font-size: 7.4pt;
     font-weight: 600;
     padding: 1.5px 7px;
     border-radius: 999px;
     border: 1px solid transparent;
+  }
+
+  .pill-type {
+    background: #f1f5f9;
+    color: #475569;
+    border-color: #cbd5e1;
   }
 
   .badge-easy {
@@ -576,9 +714,9 @@ function buildQuestionsHtml({
   }
 
   .option-badge {
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
+    width: 21px;
+    height: 21px;
+    border-radius: 5px;
     background: #ffffff;
     border: 1.2px solid #94a3b8;
     color: #334155;
@@ -588,7 +726,7 @@ function buildQuestionsHtml({
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    margin-top: 1px;
+    margin-top: 0.5px;
   }
 
   .option-badge-correct {
@@ -636,7 +774,49 @@ function buildQuestionsHtml({
   .solution-exp {
     font-size: 9pt;
     color: #334155;
-    line-height: 1.45;
+    line-height: 1.48;
+  }
+
+  .exp-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .exp-line + .exp-line {
+    margin-top: 3px;
+  }
+
+  .exp-right {
+    color: #064e3b;
+    font-weight: 500;
+  }
+
+  .exp-wrong {
+    color: #475569;
+  }
+
+  .exp-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    font-size: 7.5pt;
+    font-weight: 800;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .exp-mark-ok {
+    background: #d1fae5;
+    color: #047857;
+  }
+
+  .exp-mark-no {
+    background: #fee2e2;
+    color: #b91c1c;
   }
 
   .solution-trick {
@@ -762,12 +942,17 @@ function buildQuestionsHtml({
 </head>
 <body>
   <header class="doc-header">
+    <div class="doc-accent-strip"></div>
     <div class="doc-banner">
       <div class="brand-row">
-        <span>ExamVault AI • Generated Question Set</span>
+        <div class="brand-left">
+          <span class="brand-logo">EV</span>
+          <span>ExamVault AI • Question Bank</span>
+        </div>
         <span class="mode-chip">${escapeHtml(modeLabel)}</span>
       </div>
       <div class="doc-title">${safeTitle}</div>
+      <div class="doc-subtitle">${safeExam} &bull; ${safeSubject}${safeTopic && safeTopic !== safeTitle ? ` &bull; ${safeTopic}` : ''}</div>
     </div>
     <div class="meta-bar">
       <div class="meta-cell">
@@ -775,8 +960,8 @@ function buildQuestionsHtml({
         <div class="meta-value">${safeExam}</div>
       </div>
       <div class="meta-cell">
-        <div class="meta-label">Subject / Topic</div>
-        <div class="meta-value">${safeSubject} • ${safeTopic}</div>
+        <div class="meta-label">Subject</div>
+        <div class="meta-value">${safeSubject}</div>
       </div>
       <div class="meta-cell">
         <div class="meta-label">Questions</div>
@@ -784,9 +969,14 @@ function buildQuestionsHtml({
       </div>
       <div class="meta-cell">
         <div class="meta-label">Generated</div>
-        <div class="meta-value">${escapeHtml(dateStr)} (${escapeHtml(timeStr)})</div>
+        <div class="meta-value">${escapeHtml(dateStr)} &bull; ${escapeHtml(timeStr)}</div>
       </div>
     </div>
+    ${isExamMode ? `<div class="candidate-bar">
+      <div class="candidate-field"><span>Name:</span><span class="candidate-line"></span></div>
+      <div class="candidate-field"><span>Date:</span><span class="candidate-line"></span></div>
+      <div class="candidate-field"><span>Score:</span><span class="candidate-line"></span><span>/ ${questions.length}</span></div>
+    </div>` : ''}
   </header>
 
   <main>
@@ -856,14 +1046,27 @@ function buildPdfWithPdfKit(options, pdfPath) {
     const stream = fs.createWriteStream(pdfPath);
     doc.pipe(stream);
 
-    // Register a Unicode TTF font if available on Windows/Linux for cleaner symbol support
-    const fontCandidates = [
+    // Register a Unicode TTF font if available on Windows/Linux for cleaner symbol & Tamil support
+    const hasTamil = questions.some(q => /[\u0B80-\u0BFF]/.test(`${q.question || ''} ${q.optionA || ''} ${q.explanation || ''}`));
+    const fontCandidates = hasTamil ? [
+      'C:\\Windows\\Fonts\\Nirmala.ttf',
       'C:\\Windows\\Fonts\\segoeui.ttf',
+      '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+    ] : [
+      'C:\\Windows\\Fonts\\segoeui.ttf',
+      'C:\\Windows\\Fonts\\Nirmala.ttf',
       'C:\\Windows\\Fonts\\arial.ttf',
       '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
     ];
-    const boldCandidates = [
+    const boldCandidates = hasTamil ? [
+      'C:\\Windows\\Fonts\\NirmalaB.ttf',
       'C:\\Windows\\Fonts\\segoeuib.ttf',
+      '/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf',
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+    ] : [
+      'C:\\Windows\\Fonts\\segoeuib.ttf',
+      'C:\\Windows\\Fonts\\NirmalaB.ttf',
       'C:\\Windows\\Fonts\\arialbd.ttf',
       '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
     ];

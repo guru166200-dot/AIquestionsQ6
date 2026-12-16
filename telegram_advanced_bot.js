@@ -1827,6 +1827,25 @@ function getPyqYearList(examKey) {
 }
 
 // Build PYQ year-specific prompt to simulate that specific exam year
+function isQuantsSubject(subject) {
+  return /quant|math|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration/i.test(String(subject || ''));
+}
+
+function isStatementEligibleSubject(subject, topic = '') {
+  const s = String(subject || '');
+  const t = String(topic || '');
+  if (isQuantsSubject(s)) {
+    return /statement|assertion/i.test(t);
+  }
+  if (/reason/i.test(s)) {
+    return /statement|assertion|assumption|conclusion|argument|course/i.test(t);
+  }
+  if (/^(english|tamil)$/i.test(s.trim())) {
+    return false;
+  }
+  return true;
+}
+
 function getPyqSystemPrompt(examCatalog, year, section, subject, count, batchIndex = 0) {
   const seed = `PYQ_${examCatalog.name}_${year}_${section}_b${batchIndex}_${Date.now().toString(36)}`;
   const markingNote = examCatalog.marking.negative > 0
@@ -1860,7 +1879,7 @@ ${year >= 2023 ? `• This is a MODERN-ERA ${examCatalog.name} paper (${year}). 
 
 SECTION-SPECIFIC RULES FOR "${section}":
 ${subject.toLowerCase().includes('reason') ? `• Reasoning (${year}): Include all sub-types that appeared in this era — Seating Arrangement (Linear/Circular), Puzzle, Syllogism, Coding-Decoding, Blood Relations, Direction Sense, Number/Alphabet Series, Analogy, Classification. ${year >= 2020 ? 'Post-2020: Add complex multi-step puzzles and inequality-based questions.' : 'Pre-2020: Focus on direct pattern-based questions.'}` : ''}
-${subject.toLowerCase().includes('quant') || subject.toLowerCase().includes('math') ? `• Quants (${year}): Include all Arithmetic topics — Percentage, Profit/Loss, SI/CI, Ratio, TW, TSD, Mensuration, Geometry, Trigonometry, Algebra, DI. ${year >= 2019 ? 'Post-2019: Include Data Interpretation (Table/Chart) questions — 1 complete DI set of 5 questions.' : 'Pre-2019: Focus on arithmetic word problems and direct formula application.'}` : ''}
+${subject.toLowerCase().includes('quant') || subject.toLowerCase().includes('math') || subject.toLowerCase().includes('aptitude') ? `• Quants (${year}): Include all Arithmetic & Advance Maths topics — Percentage, Profit/Loss, SI/CI, Ratio, Time & Work, TSD, Mensuration, Geometry, Trigonometry, Algebra, Number System, DI. ${year >= 2019 ? 'Post-2019: Include Data Interpretation (Table/Chart) or calculation-based word problems.' : 'Pre-2019: Focus on arithmetic word problems and direct formula application.'}\n• STRICTLY PROHIBITED FOR QUANTS: Do NOT generate GS/UPSC-style "Consider the following statements (1, 2, 3)" or "Assertion (A) & Reason (R)" questions. Every Quants question MUST be a real mathematical/numerical/algebraic problem requiring calculation.` : ''}
 ${subject.toLowerCase().includes('english') ? `• English (${year}): Include Reading Comprehension (1 passage), Fill in the Blanks, Spotting Errors, Sentence Improvement, Synonyms/Antonyms, Idioms & Phrases, One Word Substitution. ${year >= 2020 ? 'Post-2020: Higher-level vocabulary and inferential RC questions.' : ''}` : ''}
 ${subject.toLowerCase().includes('general knowledge') || subject.toLowerCase().includes('awareness') || subject.toLowerCase().includes('gk') ? `• GK/GA (${year}): Mix History, Polity, Geography, Economy, Science, and MANDATORY current affairs from the ${year} period. Include events, appointments, awards, summits, and government schemes that were RELEVANT in ${year}.` : ''}
 ${subject.toLowerCase().includes('science') ? `• General Science (${year}): Physics, Chemistry, Biology basics. ${year >= 2020 ? 'Post-2020: Include COVID-19 science, vaccines, biotechnology, space missions (Chandrayaan, Artemis), renewable energy.' : ''} Emphasize NCERT Class 8-10 level concepts.` : ''}
@@ -1880,15 +1899,15 @@ ABSOLUTE QUALITY MANDATES:
 ✓ REQUIRED: Year-specific current affairs and event context
 ✓ REQUIRED: Same difficulty level as the actual ${year} paper
 ✓ REQUIRED: Step-by-step explanation for numerical questions
-✓ REQUIRED: For Assertion-Reason: use exact standard 4-option format
-✓ REQUIRED: For Statement-type: use exactly 3 statements with "1 only / 2 and 3 only / 1 and 3 only / All of the above"
+${isStatementEligibleSubject(subject) ? `✓ REQUIRED: For Assertion-Reason: use exact standard 4-option format
+✓ REQUIRED: For Statement-type: use exactly 3 statements with "1 only / 2 and 3 only / 1 and 3 only / All of the above"` : `✓ REQUIRED: For Quantitative/Reasoning/Language subjects, ask direct problem-solving/numerical/conceptual questions — NO GS-style 3-statement ("1 and 2 only") or Assertion-Reason questions`}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 STRICT OPTION & CORRECT ANSWER FORMATTING RULES:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 1. DO NOT include prefixes like "A)", "B)", "A.", "B.", "(A)", "(B)", or "Option A:" in optionA, optionB, optionC, optionD fields. Write ONLY the clean option text.
 2. "correctAnswer" MUST be EXACTLY ONE UPPERCASE LETTER: "A", "B", "C", or "D". DO NOT write "Option A", "A)", "a", or the full text.
-3. STATEMENT TYPE QUESTIONS MANDATE:
+${isStatementEligibleSubject(subject) ? `3. STATEMENT TYPE QUESTIONS MANDATE:
    - If statements 1, 2, and 3 are ALL true/correct, the "correctAnswer" MUST point to the option containing "1, 2 and 3" or "All of the above" (usually D). NEVER default to "A" if option A is "1 and 2 only"!
    - If only 1 and 2 are correct, "correctAnswer" MUST be the option with "1 and 2 only".
 4. ASSERTION-REASON QUESTIONS MANDATE:
@@ -1896,7 +1915,7 @@ STRICT OPTION & CORRECT ANSWER FORMATTING RULES:
    - B = Both (A) and (R) are true, but (R) is NOT the correct explanation of (A).
    - C = (A) is true, but (R) is false.
    - D = (A) is false, but (R) is true.
-5. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly match the option key containing the true fact AND MUST MATCH the explanation!
+5. ` : '3. '}DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly match the option key containing the true fact AND MUST MATCH the explanation!
 ${examCatalog.examKey === 'TNPSC' ? `
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 CRITICAL REQUIREMENT FOR TNPSC (TAMIL MEDIUM):
@@ -1909,7 +1928,7 @@ OUTPUT FORMAT — STRICT JSON ONLY. No markdown. Start with { immediately.
 {
   "questions": [
     {
-      "type": "Direct|Year|Statement|Assertion-Reason|Match|Chronological|Arithmetic|Numerical|Puzzle|Comprehension",
+      "type": "${isQuantsSubject(subject) ? 'Arithmetic|Numerical|Algebra|Geometry|DI' : 'Direct|Year|Statement|Assertion-Reason|Match|Chronological|Arithmetic|Numerical|Puzzle|Comprehension'}",
       "question": "Full question text as it appeared in official ${examCatalog.name} ${year} paper",
       "optionA": "Clean plausible option A (NO 'A)' prefix)",
       "optionB": "Clean plausible option B (NO 'B)' prefix)",
@@ -2389,6 +2408,7 @@ SECTION RULES — General Awareness / General Knowledge:
 SECTION RULES — Quantitative Aptitude / Mathematics:
 • TOPICS: Number System, Simplification & Surds, Percentage, Profit & Loss & Discount, Simple & Compound Interest, Ratio & Proportion, Partnerships, Averages, Time & Work, Speed Time & Distance (Trains, Boats & Streams), Pipes & Cisterns, Mixtures & Alligations, Ages, Mensuration (2D & 3D), Trigonometry & Heights and Distances, Geometry (Triangles, Circles, Polygons), Algebra & Polynomials, HCF & LCM, Data Interpretation (Tables, Pie, Bar, Line).
 • FOR BANK: Arithmetic word problems, DI (Table, Bar, Pie, Line graph, Caselets), Quadratic Equations, Number Series (missing/wrong term), Quantity I & II comparison.
+• STRICTLY PROHIBITED IN QUANTS: Do NOT generate GS/UPSC-style "Consider the following statements (1, 2, 3)" or "Assertion (A) & Reason (R)" questions. Every Quants question MUST be a real mathematical, numerical, algebraic, geometric, or arithmetic word problem requiring calculation.
 • CHAIN-OF-THOUGHT MATHEMATICAL PRECISION PROTOCOL:
   1. Explicitly identify all given values with units (e.g., Principal = Rs. 10,000, Rate = 10%, Time = 2 years).
   2. State the exact mathematical formula (e.g., CI = P * (1 + R/100)^t - P).
@@ -2487,7 +2507,7 @@ STRICT OPTION & CORRECT ANSWER FORMATTING RULES:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 1. DO NOT include prefixes like "A)", "B)", "A.", "B.", "(A)", "(B)", or "Option A:" in optionA, optionB, optionC, optionD fields. Write ONLY the clean option text.
 2. "correctAnswer" MUST be EXACTLY ONE UPPERCASE LETTER: "A", "B", "C", or "D". DO NOT write "Option A", "A)", "a", or the full text.
-3. STATEMENT TYPE QUESTIONS MANDATE:
+${isStatementEligibleSubject(subject) ? `3. STATEMENT TYPE QUESTIONS MANDATE:
    - If statements 1, 2, and 3 are ALL true/correct, the "correctAnswer" MUST point to the option containing "1, 2 and 3" or "All of the above" (usually D). NEVER default to "A" if option A is "1 and 2 only"!
    - If only 1 and 2 are correct, "correctAnswer" MUST be the option with "1 and 2 only".
 4. ASSERTION-REASON QUESTIONS MANDATE:
@@ -2495,14 +2515,14 @@ STRICT OPTION & CORRECT ANSWER FORMATTING RULES:
    - B = Both (A) and (R) are true, but (R) is NOT the correct explanation of (A).
    - C = (A) is true, but (R) is false.
    - D = (A) is false, but (R) is true.
-5. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly match the option key containing the true facts AND MUST MATCH the explanation!
+5. ` : '3. '}DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly match the option key containing the true facts AND MUST MATCH the explanation!
 
 OUTPUT FORMAT — STRICT JSON ONLY. NO markdown. START with { immediately.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 {
   "questions": [
     {
-      "type": "Direct|Year|Statement|Assertion-Reason|Match|Chronological|Arithmetic|Numerical|Puzzle|Comprehension",
+      "type": "${isQuantsSubject(subject) ? 'Arithmetic|Numerical|Algebra|Geometry|DI' : 'Direct|Year|Statement|Assertion-Reason|Match|Chronological|Arithmetic|Numerical|Puzzle|Comprehension'}",
       "question": "Complete question text exactly as it would appear in an official ${exam} paper",
       "optionA": "Clean plausible option A (NO 'A)' prefix)",
       "optionB": "Clean plausible option B (NO 'B)' prefix)",
@@ -2533,9 +2553,10 @@ STRICT RULES:
 1. Every question MUST be at the level of an actual ${exam} official exam paper — not practice app level, not textbook level.
 2. All 4 options MUST be carefully crafted to mislead partially-prepared candidates.
 3. For numerical questions: show step-by-step working in explanation with units.
-4. For statement-type: use EXACTLY 3 statements with options like "1 only / 2 and 3 only / 1 and 3 only / All of the above".
+${isStatementEligibleSubject(subject) ? `4. For statement-type: use EXACTLY 3 statements with options like "1 only / 2 and 3 only / 1 and 3 only / All of the above".
 5. For Assertion-Reason: use EXACTLY standard 4-option format.
-6. 40% must be actual PYQs with source + year tagged. Remaining 60% = high probability + expected.
+6.` : `4. For Quantitative Aptitude / Reasoning / Language sections: do NOT generate GS-style 3-statement ("1 and 2 only") or Assertion-Reason questions; focus on genuine calculation, logic, or language questions.
+5.`} 40% must be actual PYQs with source + year tagged. Remaining 60% = high probability + expected.
 7. NO trivial questions. NO repeated sub-types consecutively.
 8. Return EXACTLY ${count} questions — not fewer, not more.
 9. Keep this batch completely unique from other batches (seed: [${seed2}]).`;
@@ -2710,15 +2731,25 @@ function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = 
   const yearRange = isCurrentAffairs ? '2024 to 2026' : '2000 to 2026';
   const isBankSetBased = isBankSetBasedHelper(exam, topic);
 
+  const isQuant = isQuantsSubject(subject);
+  const allowStatementTypes = isStatementEligibleSubject(subject, topic);
+  const isReason = /reason/i.test(String(subject || ''));
+  const isLang = /^(english|tamil)$/i.test(String(subject || '').trim());
+
   let specificGuidance = '';
-  if (exam === 'Bank') {
-    if (subject === 'Quants') {
-      specificGuidance = `• BANK QUANTS: Real-world arithmetic word problems (Percentage, Profit/Loss, SI/CI, Ratio, Time & Work, Speed/Distance). Exact calculation steps in explanation. All 4 options plausible close numerical values. Tag as "Arithmetic".`;
-    } else if (subject === 'Reasoning') {
-      specificGuidance = `• BANK REASONING: Unambiguous clues with EXACTLY ONE valid arrangement/solution (Puzzles, Seating, Syllogisms, Direction, Blood Relations). Step-by-step logical proof in explanation. Tag as "Logical Deduction".`;
-    } else {
-      specificGuidance = `• BANK EXAM STANDARD: High-speed conceptual and practical questions for ${subject}.`;
-    }
+  if (isQuant) {
+    const quantMediumNote = (exam === 'TNPSC' && medium === 'Tamil')
+      ? '\n• TAMIL MEDIUM QUANTS: Write all word problems, numbers/units, options, and step-by-step calculations in clear authentic Tamil (தமிழ் மொழி).'
+      : '';
+    specificGuidance = `
+• QUANTITATIVE APTITUDE / MATHS STRICT RULES (${exam}):
+  1. Generate ONLY real mathematical, numerical, algebraic, geometric, trigonometric, mensuration, or arithmetic word problems (or Data Interpretation / Number Series / Quadratic Equations when matching the topic).
+  2. STRICTLY BANNED: Do NOT generate GS/UPSC-style multi-statement questions ("Consider the following statements: 1... 2... 3... / 1 and 2 only"), Assertion (A) & Reason (R) questions, or Match-the-Following theory questions. Every question must require solving a mathematical problem!${/data\s*sufficiency|quantity/i.test(String(topic || '')) ? '\n  3. Exception for Data Sufficiency / Quantity Comparison: follow standard Bank Data Sufficiency or Quantity I / II format.' : ''}
+  4. Show exact formula, step-by-step calculation, and final units in "explanation". All 4 options must be realistic close numerical/algebraic values.${quantMediumNote}`;
+  } else if (isReason) {
+    specificGuidance = `• REASONING (${exam}): Unambiguous logical/analytical questions (Puzzles, Seating, Syllogisms, Coding-Decoding, Series, Blood Relations, Direction Sense, Analogies, Inequalities) with step-by-step proof in explanation. Avoid GK/History statement questions.`;
+  } else if (exam === 'Bank') {
+    specificGuidance = `• BANK EXAM STANDARD: High-speed conceptual and practical questions for ${subject}.`;
   } else if (exam === 'TNPSC') {
     if (medium === 'Tamil') {
       specificGuidance = `
@@ -2740,9 +2771,32 @@ Do NOT use English words or English alphabets in question text, options, or expl
     specificGuidance = `• RRB STANDARD: Focus on NCERT science (Physics, Chemistry, Biology), Indian Railways facts, geography, and general awareness.`;
   } else if (exam === 'JE') {
     specificGuidance = `• JE TECHNICAL: Engineering problems (Fluid Mechanics, Thermodynamics, SOM, TOM, Machine Design, Production, Material Science). Show formulas and SI units in explanation.`;
+  } else if (isLang) {
+    specificGuidance = `• LANGUAGE (${subject}): Focus on grammar rules, error spotting, vocabulary, idioms, comprehension, and sentence improvement.`;
   } else {
     specificGuidance = `• SSC STANDARD: High-yield questions covering NCERT 6th-12th concepts, Indian polity, history, geography, economy, and general science.`;
   }
+
+  const statementRulesBlock = allowStatementTypes
+    ? `4. STATEMENT & MULTI-STATEMENT QUESTIONS MANDATE:
+   - If statements 1, 2, and 3 are all true/correct, the "correctAnswer" MUST BE the option containing "1, 2 and 3" or "All of the above" (usually D). NEVER label it as "A" if Option A is "1 and 2 only"!
+   - If only 1 and 2 are correct, "correctAnswer" MUST be the option with "1 and 2 only".
+5. ASSERTION-REASON QUESTIONS MANDATE:
+   - A = Both (A) and (R) are true, and (R) is the correct explanation of (A).
+   - B = Both (A) and (R) are true, but (R) is NOT the correct explanation of (A).
+   - C = (A) is true, but (R) is false.
+   - D = (A) is false, but (R) is true.
+6.`
+    : `4. NO STATEMENT / ASSERTION-REASON FORMATS: Do NOT generate "Consider the following statements (1, 2, 3)" or "Assertion (A) & Reason (R)" questions for ${subject} unless explicitly requested by the topic. Use direct problem-solving / calculation / conceptual MCQs.
+5.`;
+
+  const jsonTypeOptions = isQuant
+    ? 'Arithmetic|Numerical|Algebra|Geometry|Word Problem'
+    : isReason
+      ? 'Puzzle|Syllogism|Coding|Series|Logical Deduction'
+      : isLang
+        ? 'Grammar|Vocabulary|Error Spotting|Comprehension'
+        : 'Direct|Year|Statement|Assertion-Reason|Match|Chronological';
 
   const setInstruction = isBankSetBased ? `\n• BANK SET-BASED: Provide 1 shared "context" passage for every set of 5 questions.` : '';
   const sourceInstruction = pastedText ? `\n• SOURCE TEXT: Generate questions ONLY from this provided text:\n${pastedText}\n` : '';
@@ -2755,24 +2809,16 @@ MANDATORY RULES:
 1. Difficulty distribution: 30% Easy, 50% Moderate, 20% Hard. Real exam standards.
 2. All 4 options (optionA, optionB, optionC, optionD) MUST be clean text ONLY without prefixes like "A)", "B)", "(A)", "Option A:".
 3. "correctAnswer" MUST be EXACTLY ONE uppercase letter: "A", "B", "C", or "D".
-4. STATEMENT & MULTI-STATEMENT QUESTIONS MANDATE:
-   - If statements 1, 2, and 3 are all true/correct, the "correctAnswer" MUST BE the option containing "1, 2 and 3" or "All of the above" (usually D). NEVER label it as "A" if Option A is "1 and 2 only"!
-   - If only 1 and 2 are correct, "correctAnswer" MUST be the option with "1 and 2 only".
-5. ASSERTION-REASON QUESTIONS MANDATE:
-   - A = Both (A) and (R) are true, and (R) is the correct explanation of (A).
-   - B = Both (A) and (R) are true, but (R) is NOT the correct explanation of (A).
-   - C = (A) is true, but (R) is false.
-   - D = (A) is false, but (R) is true.
-6. "explanation" MUST clearly explain why the correct option is right AND why wrong options are incorrect.
-7. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly point to the option key containing the correct facts AND match the explanation!
+${statementRulesBlock} "explanation" MUST clearly explain why the correct option is right AND why wrong options are incorrect.
+${allowStatementTypes ? '7' : '6'}. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly point to the option key containing the correct facts AND match the explanation!
 ${specificGuidance}${setInstruction}${sourceInstruction}
-8. STRICT JSON OUTPUT ONLY. Start with { immediately. No markdown fences.
+${allowStatementTypes ? '8' : '7'}. STRICT JSON OUTPUT ONLY. Start with { immediately. No markdown fences.
 
 JSON FORMAT:
 {
   "questions": [
     {
-      ${isBankSetBased ? '"context": "Shared context string for 5 questions",\n      ' : ''}"type": "${exam === 'Bank' ? (subject === 'Quants' ? 'Arithmetic' : 'Bank Standard') : 'Direct|Year|Statement|Assertion-Reason|Match|Chronological'}",
+      ${isBankSetBased ? '"context": "Shared context string for 5 questions",\n      ' : ''}"type": "${jsonTypeOptions}",
       "question": "Clear question text",
       "optionA": "Option A text",
       "optionB": "Option B text",
@@ -2790,10 +2836,13 @@ JSON FORMAT:
 }
 
 function getUserPrompt(exam, subject, topic, count, pastedText = null, seed = "", medium = 'Tamil') {
+  const quantNote = isQuantsSubject(subject) && !/statement|assertion/i.test(String(topic || ''))
+    ? ' Generate numerical/calculation-based Quantitative Aptitude problems (NO statement-type or Assertion-Reason questions).'
+    : '';
   if (exam === 'TNPSC' && medium === 'Tamil') {
-    return `Generate EXACTLY ${count} official-standard TNPSC MCQs 100% in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students for topic: "${topic}" (${subject}). Seed: [${seed}]. Return strict JSON with exactly ${count} questions entirely in Tamil.`;
+    return `Generate EXACTLY ${count} official-standard TNPSC MCQs 100% in authentic TAMIL LANGUAGE (தமிழ் மொழி) for Tamil Medium students for topic: "${topic}" (${subject}). Seed: [${seed}].${quantNote} Return strict JSON with exactly ${count} questions entirely in Tamil.`;
   }
-  return `Generate EXACTLY ${count} official-standard ${exam} MCQs for topic: "${topic}" (${subject}). Seed: [${seed}]. Return strict JSON with exactly ${count} questions.`;
+  return `Generate EXACTLY ${count} official-standard ${exam} MCQs for topic: "${topic}" (${subject}). Seed: [${seed}].${quantNote} Return strict JSON with exactly ${count} questions.`;
 }
 
 
