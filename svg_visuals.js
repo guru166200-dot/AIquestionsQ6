@@ -808,7 +808,11 @@ const QUANTS_QUICK_TABLES = {
 function getQuantsFormulaSheet(topic = '', exam = 'SSC') {
   const qLower = String(topic || '').toLowerCase();
   let matched = QUANTS_FORMULA_SECTIONS.filter(sec =>
-    sec.keywords.some(kw => qLower.includes(kw))
+    sec.keywords.some(kw => {
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = (kw.length <= 3 || kw === 'age') ? `\\b${escaped}\\b` : `\\b${escaped}`;
+      return new RegExp(pattern, 'i').test(qLower);
+    })
   );
 
   const isFullMaster = matched.length === 0;

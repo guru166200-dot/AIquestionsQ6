@@ -938,20 +938,23 @@ function showWorkbookMenu(chatId, messageId = null) {
 }
 
 function showFormulaMenu(chatId, messageId = null) {
-  const text = `📐 <b>Quants Formula & Shortcut Cheat Sheets</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
-    `Download a crisp, printable 1-page Formula & Shortcut PDF for any Quantitative Aptitude category, or type <code>/formulas &lt;topic&gt;</code>:`;
+  const text = `📐 <b>Quants Concept &amp; Formula Handbooks</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+    `Download a concept-first visual PDF (Idea, Diagrams, Formulas, Solved Examples &amp; Tips) for any Quants category, or type <code>/formulas &lt;topic&gt;</code>:`;
   const keyboard = {
     inline_keyboard: [
-      [{ text: '🏆 Complete Quants Master Sheet (All Topics)', callback_data: 'formula_pdf_master' }],
+      [{ text: '🏆 Complete Master Handbook (All 6 Sections)', callback_data: 'formula_pdf_master' }],
       [
-        { text: '📊 % / Ratio / Avg', callback_data: 'formula_pdf_percentage' },
+        { text: '📊 % / Ratio / Alligation', callback_data: 'formula_pdf_percentage' },
         { text: '💰 Profit / SI / CI', callback_data: 'formula_pdf_profit' }
       ],
       [
         { text: '🚂 Time, Work & Speed', callback_data: 'formula_pdf_work_speed' },
-        { text: '📐 Mensuration & Geometry', callback_data: 'formula_pdf_mensuration' }
+        { text: '📦 Mensuration (2D & 3D)', callback_data: 'formula_pdf_mensuration' }
       ],
-      [{ text: '🔢 Algebra, Trig & Number System', callback_data: 'formula_pdf_algebra' }],
+      [
+        { text: '📐 Geometry & Trig', callback_data: 'formula_pdf_geometry' },
+        { text: '🔢 Algebra & Number System', callback_data: 'formula_pdf_algebra' }
+      ],
       [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
     ]
   };
@@ -7488,7 +7491,15 @@ Status: <b>${schedule.status.toUpperCase()}</b>
 
     if (data.startsWith('formula_pdf_')) {
       const key = data.replace('formula_pdf_', '');
-      const topicMap = { master: '', percentage: 'percentage', profit: 'profit', work_speed: 'speed', mensuration: 'mensuration', algebra: 'algebra' };
+      const topicMap = {
+        master: '',
+        percentage: 'Percentage, Ratio & Alligation',
+        profit: 'Profit, Loss & Interest',
+        work_speed: 'Time, Work, Speed & Boats',
+        mensuration: 'Mensuration (2D & 3D)',
+        geometry: 'Geometry & Trigonometry',
+        algebra: 'Algebra & Number System'
+      };
       bot.answerCallbackQuery(query.id, 'Generating Formula Sheet PDF...');
       sendFormulaSheetPdfToChat(chatId, topicMap[key] || '', 'ExamVault').catch(err => {
         bot.sendMessage(chatId, `❌ Formula PDF error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
