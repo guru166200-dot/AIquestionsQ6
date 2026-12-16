@@ -4,6 +4,8 @@
 
 # Project states
 schedules.json
+last_generated.json
+pdf_prefs.json
 
 # Dependencies
 node_modules/

@@ -17,6 +17,7 @@ const fs = require('fs');
 const cron = require('node-cron');
 const http = require('http'); // Required for health checks on Render
 require('dotenv').config();
+const { generateQuestionsPDF } = require('./pdf_exporter');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 let NOTION_KEY = process.env.NOTION_API_KEY;
@@ -116,6 +117,12 @@ const activeFlashcardSessions = new Map();
 
 // Pinned status messages: { chatId: messageId }
 const pinnedMessagesMap = new Map();
+
+// Last generated question sets per user for on-demand PDF export
+const lastGeneratedSets = new Map();
+
+// Per-user PDF export preferences: { chatId: { autoExport: boolean, defaultMode: 'exam'|'study' } }
+const userPdfPrefs = new Map();
 
 function savePinnedTokens() {
   try {
@@ -648,6 +655,159 @@ function loadFlashcards() {
   }
 }
 
+function saveLastGeneratedSets() {
+  try {
+    const data = JSON.stringify(Array.from(lastGeneratedSets.entries()), null, 2);
+    fs.writeFileSync('last_generated.json', data, 'utf8');
+  } catch (err) {
+    console.error('Error saving last generated sets:', err.message);
+  }
+}
+
+function loadLastGeneratedSets() {
+  try {
+    if (fs.existsSync('last_generated.json')) {
+      const data = fs.readFileSync('last_generated.json', 'utf8');
+      const entries = JSON.parse(data);
+      for (const [key, val] of entries) lastGeneratedSets.set(key, val);
+      console.log(`📄 Loaded last generated question sets for ${lastGeneratedSets.size} users.`);
+    }
+  } catch (err) {
+    console.error('Error loading last generated sets:', err.message);
+  }
+}
+
+function savePdfPrefs() {
+  try {
+    const data = JSON.stringify(Array.from(userPdfPrefs.entries()), null, 2);
+    fs.writeFileSync('pdf_prefs.json', data, 'utf8');
+  } catch (err) {
+    console.error('Error saving PDF prefs:', err.message);
+  }
+}
+
+function loadPdfPrefs() {
+  try {
+    if (fs.existsSync('pdf_prefs.json')) {
+      const data = fs.readFileSync('pdf_prefs.json', 'utf8');
+      const entries = JSON.parse(data);
+      for (const [key, val] of entries) userPdfPrefs.set(key, val);
+    }
+  } catch (err) {
+    console.error('Error loading PDF prefs:', err.message);
+  }
+}
+
+function getPdfPref(chatId) {
+  return userPdfPrefs.get(chatId) || { autoExport: true, defaultMode: 'exam' };
+}
+
+function cacheGeneratedQuestionSet(chatId, payload) {
+  if (!payload || !Array.isArray(payload.questions) || payload.questions.length === 0) return null;
+  const entry = {
+    title: payload.title || payload.topic || `${payload.exam || 'ExamVault'} Practice Set`,
+    exam: payload.exam || 'General',
+    subject: payload.subject || 'General',
+    topic: payload.topic || payload.title || 'Practice Set',
+    modelUsed: payload.modelUsed || 'ExamVault AI',
+    questions: payload.questions,
+    generatedAt: new Date().toISOString()
+  };
+  lastGeneratedSets.set(chatId, entry);
+  saveLastGeneratedSets();
+  return entry;
+}
+
+async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyProgress = true) {
+  if (!payload || !Array.isArray(payload.questions) || payload.questions.length === 0) {
+    throw new Error('No questions available to export.');
+  }
+
+  let waitMsg = null;
+  if (notifyProgress) {
+    waitMsg = await bot.sendMessage(
+      chatId,
+      `📄 <b>Preparing Aligned PDF...</b>\n<i>Formatting ${payload.questions.length} questions (${mode === 'exam' ? 'Exam Paper + Key at End' : 'Study Guide with Solutions'})...</i>`,
+      { parse_mode: 'HTML' }
+    ).catch(() => null);
+  }
+
+  let generated = null;
+  try {
+    generated = await generateQuestionsPDF({
+      ...payload,
+      mode
+    });
+
+    const modeTitle = mode === 'exam' ? 'Practice Paper (Answer Key at End)' : 'Study Guide (With Solutions)';
+    const caption =
+      `📄 <b>${escapeHTML(payload.title || payload.topic || 'Generated Questions')}</b>\n` +
+      `🏛️ <b>Exam:</b> ${escapeHTML(payload.exam || 'General')} | 📚 <b>Subject:</b> ${escapeHTML(payload.subject || 'Mixed')}\n` +
+      `🔢 <b>Questions:</b> ${payload.questions.length} MCQs | 📋 <b>Format:</b> ${modeTitle}`;
+
+    await bot.sendDocument(
+      chatId,
+      fs.createReadStream(generated.pdfPath),
+      { caption, parse_mode: 'HTML' },
+      { filename: generated.fileName, contentType: 'application/pdf' }
+    );
+  } finally {
+    if (generated && typeof generated.cleanup === 'function') {
+      generated.cleanup();
+    }
+    if (waitMsg) {
+      bot.deleteMessage(chatId, waitMsg.message_id).catch(() => { });
+    }
+  }
+}
+
+function showPdfExportMenu(chatId, messageId = null) {
+  const cached = lastGeneratedSets.get(chatId);
+  const bookmarks = userBookmarks.get(chatId) || [];
+  const pref = getPdfPref(chatId);
+
+  let text = `📄 <b>Export Questions to Aligned PDF</b>\n━━━━━━━━━━━━━━━━━━━━\n`;
+  if (cached && cached.questions && cached.questions.length > 0) {
+    text += `📌 <b>Latest Generated Set:</b>\n` +
+      `• <b>Topic:</b> ${escapeHTML(cached.title || cached.topic)}\n` +
+      `• <b>Exam / Subject:</b> ${escapeHTML(cached.exam)} › ${escapeHTML(cached.subject)}\n` +
+      `• <b>Questions:</b> ${cached.questions.length} MCQs\n\n`;
+  } else {
+    text += `<i>No recently generated question set cached yet. Generate a test or export your bookmarked questions below.</i>\n\n`;
+  }
+
+  text += `⚙️ <b>Auto-Export on Generation:</b> ${pref.autoExport ? '🟢 ON' : '🔴 OFF'} ` +
+    `(${pref.defaultMode === 'study' ? 'Study Guide' : 'Exam Paper'})`;
+
+  const keyboard = [];
+  if (cached && cached.questions && cached.questions.length > 0) {
+    keyboard.push([{ text: '📝 Study Guide PDF (Inline Solutions)', callback_data: 'pdf_export_study' }]);
+    keyboard.push([{ text: '📋 Exam Paper PDF (Key & Solutions at End)', callback_data: 'pdf_export_exam' }]);
+  }
+  if (bookmarks.length > 0) {
+    keyboard.push([{ text: `🔖 Export ${bookmarks.length} Bookmarked Qs to PDF`, callback_data: 'pdf_export_bookmarks' }]);
+  }
+  keyboard.push([
+    { text: pref.autoExport ? '📄 Auto-PDF: ON' : '📄 Auto-PDF: OFF', callback_data: 'toggle_auto_pdf' },
+    { text: pref.defaultMode === 'study' ? '🔄 Auto Style: Study' : '🔄 Auto Style: Paper', callback_data: 'toggle_auto_pdf_mode' }
+  ]);
+  keyboard.push([{ text: '🎯 Generate New Questions', callback_data: 'take_test' }]);
+  keyboard.push([{ text: '🔙 Main Menu', callback_data: 'main_menu' }]);
+
+  if (messageId) {
+    bot.editMessageText(text, {
+      chat_id: chatId,
+      message_id: messageId,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard }
+    }).catch(() => {
+      bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+    });
+  } else {
+    bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+}
+
 function recordQuizStats(chatId, exam, subject, score, total) {
   const existing = userStats.get(chatId) || {
     totalTests: 0, totalQuestions: 0, totalCorrect: 0, streak: 0,
@@ -741,6 +901,8 @@ loadUserMediums();
 loadTokenStats();
 loadExamDates();
 loadFlashcards();
+loadLastGeneratedSets();
+loadPdfPrefs();
 
 
 // ==================== NOTION HELPERS ====================
@@ -2142,6 +2304,19 @@ async function startPyqSession(chatId, examKey, year) {
     // Save PYQ paper questions to Notion Vault with progress animation & direct URL link
     const pyqSubject = `Official PYQ Papers`;
     const pyqTopic = `${catalog.name} ${year} Official PYQ Paper`;
+    const cachedPyq = cacheGeneratedQuestionSet(chatId, {
+      title: pyqTopic,
+      exam: catalog.name,
+      subject: pyqSubject,
+      topic: pyqTopic,
+      modelUsed: session.modelUsed,
+      questions: allQuestions
+    });
+    if (cachedPyq && getPdfPref(chatId).autoExport) {
+      sendQuestionsPdfToChat(chatId, cachedPyq, 'exam', false).catch(err => {
+        console.error('[PYQ PDF Export Error]:', err.message);
+      });
+    }
     saveAllQuestionsToNotion(catalog.name, pyqSubject, pyqTopic, allQuestions, chatId)
       .then(notionUrl => {
         if (notionUrl) session.notionUrl = notionUrl;
@@ -3084,10 +3259,32 @@ async function generateQuestionsWithAnimation(chatId, topic, exam, subject, coun
         {
           chat_id: chatId,
           message_id: statusMsg.message_id,
-          parse_mode: 'HTML'
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [[
+              { text: '📝 Study PDF', callback_data: 'pdf_export_study' },
+              { text: '📋 Exam Paper PDF', callback_data: 'pdf_export_exam' }
+            ]]
+          }
         }
       );
     } catch (e) { }
+
+    const cachedSet = cacheGeneratedQuestionSet(chatId, {
+      title: topic,
+      exam,
+      subject,
+      topic,
+      modelUsed,
+      questions
+    });
+
+    if (cachedSet && getPdfPref(chatId).autoExport) {
+      const pdfMode = getPdfPref(chatId).defaultMode || 'exam';
+      sendQuestionsPdfToChat(chatId, cachedSet, pdfMode, false).catch(e => {
+        console.error('Background PDF export failed:', e.message);
+      });
+    }
 
     // Immediately save to Notion — don't wait for quiz end
     bot.sendMessage(chatId, `💾 <b>Saving ${questions.length} questions to Notion...</b>\n📂 <b>Path:</b> ${escapeHTML(exam)} › ${escapeHTML(subject)} › ${escapeHTML(topic)}`, { parse_mode: 'HTML' });
@@ -3170,6 +3367,7 @@ function showBookmarkItem(chatId, messageId) {
   const keyboard = {
     inline_keyboard: [
       [{ text: '🗑️ Remove Bookmark', callback_data: 'bm_delete' }],
+      [{ text: '📄 Export All Bookmarks PDF', callback_data: 'pdf_export_bookmarks' }],
       session.current + 1 < session.items.length ? [{ text: '➡️ Next Bookmark', callback_data: 'bm_next' }] : [],
       [{ text: '🏠 Main Menu', callback_data: 'main_menu' }]
     ].filter(r => r.length > 0)
@@ -3239,6 +3437,9 @@ function getMainKeyboard(chatId) {
     [
       { text: '🔢 Live Token Count', callback_data: 'live_token_count' },
       { text: '📋 Paster', callback_data: 'paster' }
+    ],
+    [
+      { text: '📄 Export PDF', callback_data: 'pdf_export_menu' }
     ]
   ];
 
@@ -3281,6 +3482,7 @@ function getSettingsKeyboard(chatId = null) {
     inline_keyboard: [
       [{ text: `🌐 TNPSC Medium: ${medLabel}`, callback_data: 'toggle_tnpsc_medium' }],
       [{ text: '🔍 Check Connections', callback_data: 'test_connections' }],
+      [{ text: '📄 PDF Export & Auto-Export Settings', callback_data: 'pdf_export_menu' }],
       [{ text: '🔗 Update Notion Key', callback_data: 'update_notion_key' }],
       [{ text: '🆔 Update Notion ID', callback_data: 'update_notion_id' }],
       [{ text: '🔑 Update Gemini Key', callback_data: 'update_gemini_key' }],
@@ -4121,6 +4323,20 @@ async function startMockOrPyqSession(chatId, patternKey, count = null, title = n
         ? `${pattern.name} — Express Mock (${dateStr})`
         : `${pattern.name} — Full Official Mock Exam (${dateStr})`));
 
+    const cachedMock = cacheGeneratedQuestionSet(chatId, {
+      title: mockTopic,
+      exam: pattern.name,
+      subject: mockSubject,
+      topic: mockTopic,
+      modelUsed: session.modelUsed,
+      questions: allQuestions
+    });
+    if (cachedMock && getPdfPref(chatId).autoExport) {
+      sendQuestionsPdfToChat(chatId, cachedMock, 'exam', false).catch(err => {
+        console.error('[Mock PDF Export Error]:', err.message);
+      });
+    }
+
     saveAllQuestionsToNotion(pattern.name, mockSubject, mockTopic, allQuestions, chatId)
       .then(notionUrl => {
         if (notionUrl) session.notionUrl = notionUrl;
@@ -4331,6 +4547,7 @@ function finishMockExam(chatId, messageId) {
   const keyboard = {
     inline_keyboard: [
       wrongAnswers.length > 0 ? [{ text: `🔁 Review ${wrongAnswers.length} Wrong / Skipped Answers`, callback_data: 'review_wrong' }] : [],
+      [{ text: '📄 Export Paper to PDF', callback_data: 'pdf_export_menu' }],
       [{ text: '📈 View Performance Stats', callback_data: 'view_stats' }],
       [{ text: '🏠 Main Menu', callback_data: 'main_menu' }]
     ].filter(r => r.length > 0)
@@ -4643,6 +4860,11 @@ bot.onText(/\/pyq/, (msg) => {
   showPyqMenu(chatId);
 });
 
+bot.onText(/\/(?:pdf|export)/, (msg) => {
+  const chatId = msg.chat.id;
+  showPdfExportMenu(chatId);
+});
+
 bot.onText(/\/help/, (msg) => {
   const chatId = msg.chat.id;
   const helpText = `
@@ -4652,6 +4874,7 @@ bot.onText(/\/help/, (msg) => {
 • <code>/schedule</code> — Schedule a test for tonight / 7 AM
 • <code>/mock</code> — Start a full-length timed mock exam
 • <code>/pyq</code> — Practice official Previous Year Question papers
+• <code>/pdf</code> — Export generated questions to aligned PDF
 • <code>/currentaffairs</code> — Instant 5 Current Affairs 2025-2026 MCQs
 • <code>/flashcard</code> — Formula & key fact revision cards
 
@@ -5172,6 +5395,7 @@ ${grade}
 
         const resultKeyboard = { inline_keyboard: [] };
         if (wrongCount > 0) resultKeyboard.inline_keyboard.push([{ text: `🔁 Review ${wrongCount} Wrong Answer(s)`, callback_data: 'review_wrong' }]);
+        resultKeyboard.inline_keyboard.push([{ text: '📄 Export Questions to PDF', callback_data: 'pdf_export_menu' }]);
         resultKeyboard.inline_keyboard.push([{ text: '📈 View My Stats', callback_data: 'view_stats' }]);
         resultKeyboard.inline_keyboard.push([{ text: '🏠 Main Menu', callback_data: 'main_menu' }]);
 
@@ -6401,6 +6625,74 @@ Status: <b>${schedule.status.toUpperCase()}</b>
         reply_markup: { inline_keyboard: [[{ text: '🔙 Main Menu', callback_data: 'main_menu' }]] }
       });
       bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    // ==================== PDF EXPORT HANDLERS ====================
+    if (data === 'pdf_export_menu') {
+      showPdfExportMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data === 'toggle_auto_pdf') {
+      const current = getPdfPref(chatId);
+      const updated = { ...current, autoExport: !current.autoExport };
+      userPdfPrefs.set(chatId, updated);
+      savePdfPrefs();
+      showPdfExportMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id, `Auto-PDF Export: ${updated.autoExport ? 'ON' : 'OFF'}`);
+      return;
+    }
+
+    if (data === 'toggle_auto_pdf_mode') {
+      const current = getPdfPref(chatId);
+      const nextMode = current.defaultMode === 'study' ? 'exam' : 'study';
+      const updated = { ...current, defaultMode: nextMode };
+      userPdfPrefs.set(chatId, updated);
+      savePdfPrefs();
+      showPdfExportMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id, `Auto-PDF Style: ${nextMode === 'study' ? 'Study Guide' : 'Exam Paper'}`);
+      return;
+    }
+
+    if (data === 'pdf_export_study' || data === 'pdf_export_exam') {
+      const mode = data === 'pdf_export_study' ? 'study' : 'exam';
+      const cached = lastGeneratedSets.get(chatId);
+      if (!cached || !cached.questions || cached.questions.length === 0) {
+        bot.answerCallbackQuery(query.id, 'No generated questions found yet. Generate a test first!', { show_alert: true });
+        return;
+      }
+      bot.answerCallbackQuery(query.id, 'Generating aligned PDF...');
+      sendQuestionsPdfToChat(chatId, cached, mode, true).catch(err => {
+        console.error('PDF export error:', err.message);
+        bot.sendMessage(chatId, `❌ <b>PDF Export Failed:</b> ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+      });
+      return;
+    }
+
+    if (data === 'pdf_export_bookmarks') {
+      const bookmarks = userBookmarks.get(chatId) || [];
+      if (bookmarks.length === 0) {
+        bot.answerCallbackQuery(query.id, 'You have no bookmarked questions yet!', { show_alert: true });
+        return;
+      }
+      const bookmarkPayload = {
+        title: 'Starred Bookmarks Collection',
+        exam: 'ExamVault Bookmarks',
+        subject: 'Mixed Subjects',
+        topic: `${bookmarks.length} Starred Questions`,
+        modelUsed: 'Bookmarked Set',
+        questions: bookmarks.map(b => ({
+          ...b.q,
+          sectionName: [b.exam, b.subject, b.topic].filter(Boolean).join(' › ')
+        }))
+      };
+      bot.answerCallbackQuery(query.id, 'Exporting bookmarks PDF...');
+      sendQuestionsPdfToChat(chatId, bookmarkPayload, 'study', true).catch(err => {
+        console.error('Bookmarks PDF export error:', err.message);
+        bot.sendMessage(chatId, `❌ <b>Bookmarks PDF Failed:</b> ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+      });
       return;
     }
 
