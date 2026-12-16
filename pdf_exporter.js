@@ -118,28 +118,127 @@ function getDifficultyBadgeClass(diff) {
   return 'badge-medium';
 }
 
-function buildFormulaSheetHtml(topic, exam, titleOverride = null) {
-  const sheet = getQuantsFormulaSheet(topic, exam);
-  const sectionsHtml = sheet.sections.map(sec => `
+function renderFormulaSectionHtml(sec, compact = false) {
+  const accent = sec.accent || '#4338ca';
+  const bgTint = sec.bgTint || '#eef2ff';
+  const showVisual = !compact && sec.conceptSvg;
+  return `
     <div class="formula-sec">
-      <div class="formula-sec-title">${escapeHtml(sec.title)}</div>
-      <div class="formula-grid">
-        ${sec.items.map(it => `
-          <div class="formula-card">
-            <div class="formula-name">${escapeHtml(it.name)}</div>
-            <div class="formula-eq">${escapeHtml(it.formula)}</div>
-            ${it.tip ? `<div class="formula-tip">${escapeHtml(it.tip)}</div>` : ''}
-          </div>`).join('')}
+      <div class="formula-sec-title" style="border-left-color:${accent};background:${bgTint};">
+        <span class="formula-sec-num" style="background:${accent};">${escapeHtml(sec.num || '01')}</span>
+        <span>${escapeHtml(sec.title)}</span>
       </div>
-    </div>`).join('');
+      ${sec.conceptSummary ? `<div class="formula-sec-summary">${escapeHtml(sec.conceptSummary)}</div>` : ''}
+      ${showVisual ? `<div class="formula-sec-visual">${sec.conceptSvg}</div>` : ''}
+      <div class="formula-grid">
+        ${sec.items.map(it => {
+          const lines = Array.isArray(it.formulas) ? it.formulas : [it.formula].filter(Boolean);
+          return `
+            <div class="formula-card">
+              <div class="formula-card-top">
+                <div class="formula-name">${escapeHtml(it.name)}</div>
+                ${it.concept ? `<div class="formula-concept"><b>Idea:</b> ${escapeHtml(it.concept)}</div>` : ''}
+                <div class="formula-eq-list">
+                  ${lines.map(line => `<div class="formula-eq-line">${escapeHtml(line)}</div>`).join('')}
+                </div>
+                ${!compact && it.vars ? `<div class="formula-vars"><b>Where:</b> ${escapeHtml(it.vars)}</div>` : ''}
+              </div>
+              <div class="formula-card-foot">
+                ${it.example ? `<div class="formula-example"><b>Ex:</b> ${escapeHtml(it.example)}</div>` : ''}
+                ${it.tip ? `<div class="formula-tip"><b>Tip:</b> ${escapeHtml(it.tip)}</div>` : ''}
+              </div>
+            </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
+function renderArithmeticRefTableHtml(quickTables) {
+  const t = quickTables && quickTables.arithmetic;
+  if (!t) return '';
+  return `
+    <div class="ref-table-card">
+      <div class="ref-table-head">${escapeHtml(t.title)}</div>
+      <table class="ref-table">
+        <thead><tr>${t.headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
+        <tbody>${t.rows.map(r => `<tr>${r.map((c, idx) => `<td class="${idx % 2 === 0 ? 'ref-key' : 'ref-val'}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table>
+    </div>`;
+}
+
+function renderAdvanceRefTableHtml(quickTables) {
+  const t = quickTables && quickTables.advance;
+  if (!t) return '';
+  return `
+    <div class="ref-table-card">
+      <div class="ref-table-head">${escapeHtml(t.title)}</div>
+      <table class="ref-table">
+        <thead><tr>${t.headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
+        <tbody>${t.rows.map(r => `<tr>${r.map((c, idx) => `<td class="${idx === 0 ? 'ref-key' : 'ref-val'}">${escapeHtml(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table>
+      ${Array.isArray(t.triplets) ? `<div class="triplets-strip"><b>Must-Know Pythagorean Triplets:</b> ${t.triplets.map(tr => `<span class="triplet-pill">${escapeHtml(tr)}</span>`).join('')}</div>` : ''}
+    </div>`;
+}
+
+function buildFormulaSheetHtml(topic, exam, titleOverride = null, isStandalone = false) {
+  const sheet = getQuantsFormulaSheet(topic, exam);
+  const compact = !isStandalone;
+
+  if (sheet.isFullMaster) {
+    if (isStandalone) {
+      const p1 = sheet.sections.slice(0, 2);
+      const p2 = sheet.sections.slice(2, 4);
+      const p3 = sheet.sections.slice(4, 6);
+      return `
+        <section class="formula-sheet-wrap">
+          <div class="part-bar"><span>Part I: Percentage, Ratio &amp; Commercial Maths</span><span class="part-sub">Sections 01–02 &bull; Visual Concept Cards &amp; Examples</span></div>
+          ${p1.map(s => renderFormulaSectionHtml(s, false)).join('')}
+
+          <div class="page-break"></div>
+          <div class="part-bar"><span>Part II: Time, Speed, Boats &amp; Mensuration</span><span class="part-sub">Sections 03–04 &bull; Quick Reference Tables</span></div>
+          ${p2.map(s => renderFormulaSectionHtml(s, false)).join('')}
+          ${renderArithmeticRefTableHtml(sheet.quickTables)}
+
+          <div class="page-break"></div>
+          <div class="part-bar"><span>Part III: Geometry, Trigonometry, Algebra &amp; Number System</span><span class="part-sub">Sections 05–06 &bull; Trig &amp; Triplets</span></div>
+          ${p3.map(s => renderFormulaSectionHtml(s, false)).join('')}
+          ${renderAdvanceRefTableHtml(sheet.quickTables)}
+        </section>`;
+    }
+
+    const arithSecs = sheet.sections.filter(s => s.group === 'arithmetic');
+    const advSecs = sheet.sections.filter(s => s.group !== 'arithmetic');
+    return `
+      <section class="formula-sheet-wrap">
+        <div class="section-heading"><h2>${escapeHtml(titleOverride || sheet.title)}</h2><span class="section-sub">Part I: Arithmetic &amp; Commercial Maths</span></div>
+        ${arithSecs.map(s => renderFormulaSectionHtml(s, true)).join('')}
+        ${renderArithmeticRefTableHtml(sheet.quickTables)}
+
+        <div class="page-break"></div>
+        <div class="section-heading"><h2>${escapeHtml(titleOverride || sheet.title)}</h2><span class="section-sub">Part II: Advance Maths, Geometry &amp; Number System</span></div>
+        ${advSecs.map(s => renderFormulaSectionHtml(s, true)).join('')}
+        ${renderAdvanceRefTableHtml(sheet.quickTables)}
+      </section>`;
+  }
+
+  const hasArith = sheet.sections.some(s => s.group === 'arithmetic');
+  const hasAdv = sheet.sections.some(s => s.group !== 'arithmetic');
+  const refHtml = isStandalone
+    ? `${hasArith ? renderArithmeticRefTableHtml(sheet.quickTables) : ''}${hasAdv ? renderAdvanceRefTableHtml(sheet.quickTables) : ''}`
+    : '';
+
+  const subBar = isStandalone
+    ? `<div class="part-bar"><span>Concept Breakdown &amp; Key Formulas</span><span class="part-sub">Visual Guide, Formulas, Solved Examples &amp; Shortcuts</span></div>`
+    : `<div class="section-heading">
+        <h2>${escapeHtml(titleOverride || sheet.title)}</h2>
+        <span class="section-sub">Concept Guide, Formulas &amp; Solved Examples</span>
+      </div>`;
 
   return `
     <section class="formula-sheet-wrap">
-      <div class="section-heading">
-        <h2>${escapeHtml(titleOverride || sheet.title)}</h2>
-        <span class="section-sub">Quick Revision Cheat Sheet</span>
-      </div>
-      ${sectionsHtml}
+      ${subBar}
+      ${sheet.sections.map(s => renderFormulaSectionHtml(s, compact)).join('')}
+      ${refHtml}
     </section>`;
 }
 
@@ -349,9 +448,14 @@ function buildQuestionsHtml({
   }).join('');
 
   const isQuantDoc = /quant|math|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration/i.test(`${subject || ''} ${topic || ''}`);
-  const formulaHtml = (includeFormulaSheet || (isQuantDoc && includeFormulaSheet !== false))
-    ? `<div class="formula-lead-page">${buildFormulaSheetHtml(topic || subject, exam || 'ExamVault')}</div>`
-    : '';
+  let formulaHtml = '';
+  if (includeFormulaSheet || (isQuantDoc && includeFormulaSheet !== false)) {
+    const formulaSheetData = getQuantsFormulaSheet(topic || subject, exam || 'ExamVault');
+    const wrapClass = formulaSheetData.isFullMaster || formulaSheetData.sections.length > 2
+      ? 'formula-lead-page'
+      : 'formula-inline-box';
+    formulaHtml = `<div class="${wrapClass}">${buildFormulaSheetHtml(topic || subject, exam || 'ExamVault', null, false)}</div>`;
+  }
 
   const tocHtml = Array.isArray(tocChapters) && tocChapters.length > 0
     ? `<section class="toc-card">
@@ -1080,57 +1184,228 @@ function buildQuestionsHtml({
     break-after: page;
   }
 
+  .formula-inline-box {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border: 1px solid #c7d2fe;
+    border-radius: 9px;
+    background: #fcfdff;
+  }
+
   .formula-sec {
-    margin-bottom: 10px;
+    margin-bottom: 9px;
     break-inside: avoid;
   }
 
   .formula-sec-title {
-    font-size: 9.5pt;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 9.2pt;
     font-weight: 700;
-    color: #312e81;
+    color: #0f172a;
     background: #eef2ff;
-    border-left: 3.5px solid #4338ca;
-    padding: 4px 9px;
-    border-radius: 0 5px 5px 0;
+    border-left: 4px solid #4338ca;
+    padding: 4.5px 10px;
+    border-radius: 0 6px 6px 0;
     margin-bottom: 6px;
+  }
+
+  .formula-sec-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 17px;
+    border-radius: 4px;
+    color: #ffffff;
+    font-size: 7.4pt;
+    font-weight: 800;
+    padding: 0 4px;
   }
 
   .formula-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
+    align-items: stretch;
+  }
+
+  .formula-sec-summary {
+    font-size: 7.7pt;
+    color: #334155;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 5px;
+    padding: 4px 8px;
+    margin-bottom: 6px;
+    line-height: 1.35;
+  }
+
+  .formula-sec-visual {
+    margin-bottom: 6px;
+    text-align: center;
+  }
+
+  .formula-sec-visual svg {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    display: block;
   }
 
   .formula-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
     border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 6px 9px;
+    border-radius: 7px;
+    padding: 7px 9px;
     background: #f8fafc;
     break-inside: avoid;
   }
 
-  .formula-name {
-    font-size: 8.3pt;
-    font-weight: 700;
-    color: #1e293b;
-    margin-bottom: 2px;
+  .formula-card-top {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
   }
 
-  .formula-eq {
-    font-size: 8.5pt;
+  .formula-card-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 4px;
+  }
+
+  .formula-name {
+    font-size: 8.2pt;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 1px;
+  }
+
+  .formula-concept {
+    font-size: 7.5pt;
+    color: #334155;
+    line-height: 1.32;
+  }
+
+  .formula-eq-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    margin: 2px 0;
+  }
+
+  .formula-eq-line {
+    font-size: 8pt;
     font-weight: 600;
     color: #1e1b4b;
     background: #ffffff;
     border: 1px solid #e2e8f0;
     border-radius: 4px;
-    padding: 3px 6px;
-    margin-bottom: 3px;
+    padding: 2.5px 6px;
+    line-height: 1.32;
+  }
+
+  .formula-vars {
+    font-size: 7.1pt;
+    color: #475569;
+    line-height: 1.28;
+  }
+
+  .formula-example {
+    font-size: 7.3pt;
+    color: #065f46;
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    border-radius: 4px;
+    padding: 2.5px 6px;
+    line-height: 1.3;
   }
 
   .formula-tip {
-    font-size: 7.7pt;
+    font-size: 7.2pt;
     color: #92400e;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 4px;
+    padding: 2.5px 6px;
+    line-height: 1.3;
+  }
+
+  .ref-table-card {
+    margin-top: 8px;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    overflow: hidden;
+    background: #ffffff;
+    break-inside: avoid;
+  }
+
+  .ref-table-head {
+    background: #1e1b4b;
+    color: #ffffff;
+    font-size: 8.2pt;
+    font-weight: 700;
+    padding: 5px 10px;
+    letter-spacing: 0.3px;
+  }
+
+  .ref-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 7.9pt;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ref-table th {
+    background: #f1f5f9;
+    color: #334155;
+    font-weight: 700;
+    padding: 3.5px 7px;
+    border-bottom: 1px solid #cbd5e1;
+    text-align: center;
+  }
+
+  .ref-table td {
+    padding: 3px 7px;
+    border-bottom: 1px solid #e2e8f0;
+    border-right: 1px solid #f1f5f9;
+    text-align: center;
+  }
+
+  .ref-key {
+    font-weight: 700;
+    color: #1e1b4b;
+    background: #f8fafc;
+  }
+
+  .ref-val {
+    color: #334155;
+    font-weight: 500;
+  }
+
+  .triplets-strip {
+    padding: 6px 10px;
+    background: #f8fafc;
+    border-top: 1px solid #e2e8f0;
+    font-size: 7.8pt;
+    color: #1e293b;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .triplet-pill {
+    background: #e0e7ff;
+    color: #312e81;
+    font-weight: 700;
+    padding: 1.5px 6px;
+    border-radius: 4px;
+    font-size: 7.6pt;
   }
 
   /* Printable OMR Bubble Sheet */
@@ -1620,25 +1895,66 @@ async function renderCustomHtmlToPdf(htmlContent, filePrefix, fallbackBuilder = 
  */
 async function generateFormulaSheetPDF({ topic = '', exam = 'SSC' } = {}) {
   const sheet = getQuantsFormulaSheet(topic, exam);
-  const bodyHtml = buildFormulaSheetHtml(topic, exam, sheet.title);
+  const bodyHtml = buildFormulaSheetHtml(topic, exam, sheet.title, true);
   const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${escapeHtml(sheet.title)}</title>
   <style>
-    @page { size: A4; margin: 13mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', Arial, sans-serif; font-size: 8pt; color: #64748b; } }
+    @page {
+      size: A4;
+      margin: 8.5mm 10.5mm 10.5mm 10.5mm;
+      @bottom-left { content: "ExamVault AI • Quants Formula & Shortcut Handbook"; font-family: 'Segoe UI', Arial, sans-serif; font-size: 7.5pt; color: #64748b; }
+      @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', Arial, sans-serif; font-size: 7.5pt; font-weight: 600; color: #334155; }
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif; }
-    body { color: #0f172a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    .banner { background: linear-gradient(135deg,#1e1b4b,#4338ca); color: #fff; padding: 14px 18px; border-radius: 9px; margin-bottom: 12px; }
-    .banner h1 { font-size: 14.5pt; margin-top: 4px; }
-    .banner .sub { font-size: 8pt; color: #c7d2fe; text-transform: uppercase; letter-spacing: 0.7px; font-weight: 700; }
-    .section-heading { display: none; }
-    .formula-sec { margin-bottom: 10px; break-inside: avoid; }
-    .formula-sec-title { font-size: 9.8pt; font-weight: 700; color: #312e81; background: #eef2ff; border-left: 4px solid #4338ca; padding: 5px 10px; border-radius: 0 5px 5px 0; margin-bottom: 6px; }
-    .formula-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-    .formula-card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; background: #f8fafc; break-inside: avoid; }
-    .formula-name { font-size: 8.5pt; font-weight: 700; color: #1e293b; margin-bottom: 3px; }
-    .formula-eq { font-size: 8.6pt; font-weight: 600; color: #1e1b4b; background: #fff; border: 1px solid #e2e8f0; border-radius: 4px; padding: 4px 7px; margin-bottom: 3px; }
-    .formula-tip { font-size: 7.8pt; color: #92400e; }
+    body { color: #0f172a; font-variant-numeric: tabular-nums; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .banner { border: 1px solid #c7d2fe; border-radius: 8px; overflow: hidden; margin-bottom: 5px; }
+    .banner-strip { height: 3px; background: linear-gradient(90deg, #4f46e5, #06b6d4, #10b981); }
+    .banner-inner { background: linear-gradient(135deg,#1e1b4b 0%,#312e81 55%,#4338ca 100%); color: #fff; padding: 6.5px 13px; }
+    .banner-top { display: flex; justify-content: space-between; align-items: center; font-size: 7pt; color: #c7d2fe; text-transform: uppercase; letter-spacing: 0.7px; font-weight: 700; }
+    .banner-chip { background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.3); color: #fff; padding: 1px 7px; border-radius: 999px; font-size: 6.6pt; }
+    .banner h1 { font-size: 12.2pt; margin-top: 2px; }
+    .part-bar { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1.5px solid #312e81; padding-bottom: 2px; margin-bottom: 4px; font-size: 8.8pt; font-weight: 700; color: #1e1b4b; }
+    .part-sub { font-size: 7.2pt; color: #4338ca; font-weight: 600; }
+    .section-heading { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1.5px solid #312e81; padding-bottom: 2px; margin-bottom: 5px; }
+    .section-heading h2 { font-size: 9.6pt; color: #1e1b4b; }
+    .section-sub { font-size: 7.5pt; color: #4338ca; font-weight: 700; }
+    .page-break { page-break-before: always; break-before: page; }
+    .formula-sec { margin-bottom: 4px; break-inside: avoid; }
+    .formula-sec-title { display: flex; align-items: center; gap: 6px; font-size: 8.1pt; font-weight: 700; color: #0f172a; background: #eef2ff; border-left: 4px solid #4338ca; padding: 2.2px 8px; border-radius: 0 5px 5px 0; margin-bottom: 2.5px; }
+    .formula-sec-num { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 14px; border-radius: 3.5px; color: #fff; font-size: 6.6pt; font-weight: 800; padding: 0 4px; }
+    .formula-sec-summary { font-size: 6.9pt; color: #334155; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; padding: 2px 6px; margin-bottom: 3px; line-height: 1.24; }
+    .formula-sec-visual { margin-bottom: 3px; text-align: center; }
+    .formula-sec-visual svg { width: 100%; max-width: 100%; height: auto; max-height: 68px; display: block; }
+    .formula-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; align-items: stretch; }
+    .formula-card { display: flex; flex-direction: column; justify-content: space-between; border: 1px solid #cbd5e1; border-radius: 5px; padding: 3.5px 6px; background: #f8fafc; break-inside: avoid; }
+    .formula-card-top { display: flex; flex-direction: column; gap: 1.5px; }
+    .formula-card-foot { display: flex; flex-direction: column; gap: 1.5px; margin-top: 2px; }
+    .formula-name { font-size: 7.3pt; font-weight: 700; color: #0f172a; }
+    .formula-concept { font-size: 6.6pt; color: #334155; line-height: 1.2; }
+    .formula-eq-list { display: flex; flex-direction: column; gap: 1.5px; margin: 1px 0; }
+    .formula-eq-line { font-size: 7pt; font-weight: 600; color: #1e1b4b; background: #fff; border: 1px solid #e2e8f0; border-radius: 3px; padding: 1.3px 4.5px; line-height: 1.2; }
+    .formula-vars { font-size: 6.2pt; color: #475569; line-height: 1.18; }
+    .formula-example { font-size: 6.5pt; color: #065f46; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 3px; padding: 1.3px 4.5px; line-height: 1.18; }
+    .formula-tip { font-size: 6.4pt; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 3px; padding: 1.3px 4.5px; line-height: 1.18; }
+    .ref-table-card { margin-top: 4px; border: 1px solid #cbd5e1; border-radius: 5.5px; overflow: hidden; background: #fff; break-inside: avoid; }
+    .ref-table-head { background: #1e1b4b; color: #fff; font-size: 7.3pt; font-weight: 700; padding: 2.5px 8px; }
+    .ref-table { width: 100%; border-collapse: collapse; font-size: 7.1pt; }
+    .ref-table th { background: #f1f5f9; color: #334155; font-weight: 700; padding: 1.8px 5px; border-bottom: 1px solid #cbd5e1; text-align: center; }
+    .ref-table td { padding: 1.6px 5px; border-bottom: 1px solid #e2e8f0; border-right: 1px solid #f1f5f9; text-align: center; }
+    .ref-key { font-weight: 700; color: #1e1b4b; background: #f8fafc; }
+    .ref-val { color: #334155; font-weight: 500; }
+    .triplets-strip { padding: 4.5px 9px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 7.4pt; color: #1e293b; display: flex; flex-wrap: wrap; align-items: center; gap: 4.5px; }
+    .triplet-pill { background: #e0e7ff; color: #312e81; font-weight: 700; padding: 1px 5.5px; border-radius: 3.5px; font-size: 7.2pt; }
   </style></head><body>
-    <div class="banner"><div class="sub">ExamVault AI • Quants Reference</div><h1>${escapeHtml(sheet.title)}</h1></div>
+    <div class="banner">
+      <div class="banner-strip"></div>
+      <div class="banner-inner">
+        <div class="banner-top">
+          <span>EV • ExamVault AI • Quants Reference Handbook</span>
+          <span class="banner-chip">${sheet.isFullMaster ? 'COMPLETE MASTER SHEET' : 'TOPIC CHEAT SHEET'}</span>
+        </div>
+        <h1>${escapeHtml(sheet.title)}</h1>
+      </div>
+    </div>
     ${bodyHtml}
   </body></html>`;
 
@@ -1649,9 +1965,13 @@ async function generateFormulaSheetPDF({ topic = '', exam = 'SSC' } = {}) {
     doc.fontSize(15).fillColor('#1e1b4b').text(sheet.title);
     doc.moveDown(0.6);
     sheet.sections.forEach(sec => {
-      doc.fontSize(11).fillColor('#312e81').text(sec.title);
+      doc.fontSize(11).fillColor('#312e81').text(`${sec.num || ''} ${sec.title}`.trim());
+      if (sec.conceptSummary) doc.fontSize(8.5).fillColor('#475569').text(sec.conceptSummary);
       sec.items.forEach(it => {
-        doc.fontSize(9.5).fillColor('#0f172a').text(`• ${it.name}: ${it.formula}`);
+        const eqText = (Array.isArray(it.formulas) ? it.formulas : [it.formula]).filter(Boolean).join('  |  ');
+        doc.fontSize(9.5).fillColor('#0f172a').text(`• ${it.name}: ${eqText}`);
+        if (it.concept) doc.fontSize(8.5).fillColor('#334155').text(`   Idea: ${it.concept}`);
+        if (it.example) doc.fontSize(8.5).fillColor('#065f46').text(`   Ex: ${it.example}`);
         if (it.tip) doc.fontSize(8.5).fillColor('#92400e').text(`   Tip: ${it.tip}`);
       });
       doc.moveDown(0.5);
