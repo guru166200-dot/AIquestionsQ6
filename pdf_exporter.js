@@ -1581,6 +1581,388 @@ function renderHtmlWithBrowser(browserPath, htmlPath, pdfPath) {
   });
 }
 
+function registerPdfKitFonts(doc, hasTamil = false) {
+  const fontCandidates = hasTamil ? [
+    'C:\\Windows\\Fonts\\Nirmala.ttf',
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
+  ] : [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+    'C:\\Windows\\Fonts\\Nirmala.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf'
+  ];
+  const boldCandidates = hasTamil ? [
+    'C:\\Windows\\Fonts\\NirmalaB.ttf',
+    'C:\\Windows\\Fonts\\segoeuib.ttf',
+    '/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf'
+  ] : [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    'C:\\Windows\\Fonts\\segoeuib.ttf',
+    'C:\\Windows\\Fonts\\NirmalaB.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+    'C:\\Windows\\Fonts\\arialbd.ttf'
+  ];
+
+  let regularFont = 'Helvetica';
+  let boldFont = 'Helvetica-Bold';
+  let hasReg = false;
+  let hasBold = false;
+  for (const f of fontCandidates) {
+    if (fs.existsSync(f)) {
+      doc.registerFont('CustomRegular', f);
+      regularFont = 'CustomRegular';
+      hasReg = true;
+      break;
+    }
+  }
+  for (const f of boldCandidates) {
+    if (fs.existsSync(f)) {
+      doc.registerFont('CustomBold', f);
+      boldFont = 'CustomBold';
+      hasBold = true;
+      break;
+    }
+  }
+  return { regularFont, boldFont, hasUnicodeFont: hasReg && hasBold };
+}
+
+function sanitizePdfKitText(raw, hasUnicodeFont = false) {
+  let out = String(raw === null || raw === undefined ? '' : raw).replace(/\r\n/g, '\n');
+  if (hasUnicodeFont) return out;
+  const map = {
+    '⇒': '=>', '→': '->', '←': '<-', '↔': '<->',
+    '−': '-', '–': '-', '—': '--',
+    '₹': 'Rs.', '√': 'sqrt', 'π': 'pi', 'θ': 'theta',
+    'α': 'alpha', 'β': 'beta', 'Δ': 'Delta', 'Σ': 'Sum',
+    'ⁿ': '^n', 'ᵀ': '^T', '⁶': '^6', '⁴': '^4', '⁰': '^0',
+    '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₀': '0',
+    '⅓': '1/3', '⅔': '2/3', '≤': '<=', '≥': '>=',
+    '≈': '~', '∞': 'infinity', '✓': '[OK]', '✅': '[OK]', '❌': '[X]', '⚡': '*', '★': '*'
+  };
+  out = out.replace(/[^\x00-\xFF]/g, (ch) => {
+    if (map[ch] !== undefined) return map[ch];
+    if ('•’‘“”'.includes(ch)) return ch;
+    return ' ';
+  });
+  return out;
+}
+
+function drawPdfKitConceptVisual(doc, secKey, x, y, width, s, regularFont, boldFont, accent = '#4f46e5') {
+  const h = 44;
+  doc.save();
+  doc.roundedRect(x, y, width, h, 4).fillAndStroke('#ffffff', '#cbd5e1');
+  if (secKey === 'percentage') {
+    doc.font(boldFont).fontSize(7).fillColor('#312e81').text('VISUAL: ALLIGATION CROSS METHOD (Mixing Two Quantities)', x + 8, y + 4);
+    doc.roundedRect(x + 12, y + 15, 86, 14, 3).fillAndStroke('#eef2ff', '#818cf8');
+    doc.fillColor('#1e1b4b').font(boldFont).fontSize(7).text('Cheaper (C)', x + 12, y + 18, { width: 86, align: 'center' });
+    doc.roundedRect(x + 210, y + 15, 86, 14, 3).fillAndStroke('#eef2ff', '#818cf8');
+    doc.fillColor('#1e1b4b').text('Dearer (D)', x + 210, y + 18, { width: 86, align: 'center' });
+    doc.roundedRect(x + 114, y + 21, 80, 14, 3).fill('#4f46e5');
+    doc.fillColor('#ffffff').text('Mean (M)', x + 114, y + 24, { width: 80, align: 'center' });
+    doc.strokeColor('#6366f1').lineWidth(1).moveTo(x + 98, y + 22).lineTo(x + 114, y + 28).stroke();
+    doc.moveTo(x + 210, y + 22).lineTo(x + 194, y + 28).stroke();
+    doc.fillColor('#047857').font(boldFont).fontSize(7.2).text('Mix Ratio (C : D) = (D - M) : (M - C)', x + 312, y + 16, { width: width - 320 });
+    doc.fillColor('#475569').font(regularFont).fontSize(6.5).text(s('Ex: ₹40 & ₹70 rice for ₹50 ⇒ (70-50):(50-40) = 2:1'), x + 312, y + 28, { width: width - 320 });
+  } else if (secKey === 'profit') {
+    doc.font(boldFont).fontSize(7).fillColor('#065f46').text(s('VISUAL: CP → SP → MP PRICING CHAIN'), x + 8, y + 4);
+    const bw = 115;
+    doc.roundedRect(x + 18, y + 15, bw, 14, 3).fillAndStroke('#ecfdf5', '#10b981');
+    doc.fillColor('#064e3b').font(boldFont).fontSize(7).text('Cost Price (CP)', x + 18, y + 18, { width: bw, align: 'center' });
+    doc.roundedRect(x + 195, y + 15, bw, 14, 3).fill('#059669');
+    doc.fillColor('#ffffff').text('Selling Price (SP)', x + 195, y + 18, { width: bw, align: 'center' });
+    doc.roundedRect(x + 375, y + 15, bw, 14, 3).fillAndStroke('#ecfdf5', '#10b981');
+    doc.fillColor('#064e3b').text('Marked Price (MP)', x + 375, y + 18, { width: bw, align: 'center' });
+    doc.strokeColor('#059669').lineWidth(1.2).moveTo(x + 133, y + 22).lineTo(x + 195, y + 22).stroke();
+    doc.strokeColor('#dc2626').moveTo(x + 375, y + 22).lineTo(x + 310, y + 22).stroke();
+    doc.fillColor('#047857').fontSize(6.5).text('+Profit%', x + 135, y + 13, { width: 58, align: 'center' });
+    doc.fillColor('#b91c1c').text('-Discount%', x + 312, y + 13, { width: 60, align: 'center' });
+    doc.fillColor('#475569').font(regularFont).fontSize(6.5).text('Key Bridge: CP × (100 + Profit%) = SP = MP × (100 - Discount%)', x + 10, y + 33, { width: width - 20, align: 'center' });
+  } else if (secKey === 'work_speed') {
+    doc.font(boldFont).fontSize(7).fillColor('#0369a1').text('VISUAL: BOAT & STREAM SPEEDS (Boat = u, Stream = v)', x + 8, y + 4);
+    doc.roundedRect(x + 18, y + 15, 225, 14, 3).fillAndStroke('#e0f2fe', '#0284c7');
+    doc.fillColor('#0c4a6e').font(boldFont).fontSize(7).text(s('Downstream (With Flow): D = u + v →'), x + 18, y + 18, { width: 225, align: 'center' });
+    doc.roundedRect(x + 265, y + 15, 225, 14, 3).fillAndStroke('#ffedd5', '#ea580c');
+    doc.fillColor('#7c2d12').text(s('Upstream (Against Flow): U = u - v ←'), x + 265, y + 18, { width: 225, align: 'center' });
+    doc.fillColor('#334155').font(regularFont).fontSize(6.6).text('Reverse Recovery: Still Water u = (D + U) / 2   |   Stream Speed v = (D - U) / 2', x + 10, y + 33, { width: width - 20, align: 'center' });
+  } else if (secKey === 'mensuration') {
+    doc.font(boldFont).fontSize(7).fillColor('#5b21b6').text('VISUAL: SAME RADIUS (r) & HEIGHT (h = r) VOLUME RATIO = 1 : 2 : 3', x + 8, y + 4);
+    doc.polygon([x + 34, y + 16], [x + 18, y + 36], [x + 50, y + 36]).fillAndStroke('#ede9fe', '#6d28d9');
+    doc.fillColor('#1e1b4b').font(boldFont).fontSize(7.2).text(s('Cone = ⅓πr³ (1)'), x + 56, y + 22);
+    doc.rect(x + 195, y + 20, 24, 15).fillAndStroke('#ede9fe', '#6d28d9');
+    doc.fillColor('#1e1b4b').text(s('Hemi = ⅔πr³ (2)'), x + 225, y + 22);
+    doc.rect(x + 360, y + 16, 22, 20).fillAndStroke('#ede9fe', '#6d28d9');
+    doc.fillColor('#1e1b4b').text(s('Cylinder = πr³ (3)'), x + 388, y + 22);
+  } else if (secKey === 'geometry') {
+    doc.font(boldFont).fontSize(7).fillColor('#9d174d').text('VISUAL: RIGHT TRIANGLE TRIGONOMETRY (SOH - CAH - TOA)', x + 8, y + 4);
+    doc.polygon([x + 28, y + 14], [x + 28, y + 37], [x + 86, y + 37]).fillAndStroke('#fdf2f8', '#be185d');
+    doc.fillColor('#831843').font(boldFont).fontSize(6.5).text('p', x + 20, y + 22).text('b', x + 55, y + 36).text('h', x + 60, y + 19);
+    doc.fillColor('#1e1b4b').fontSize(7).text(s('sin θ = p/h (cosec = h/p)  |  cos θ = b/h (sec = h/b)  |  tan θ = p/b (cot = b/p)'), x + 102, y + 17, { width: width - 110 });
+    doc.fillColor('#9d174d').text('Pythagoras Theorem: p² + b² = h²', x + 102, y + 30);
+  } else {
+    doc.font(boldFont).fontSize(7).fillColor('#92400e').text('VISUAL: RECIPROCAL POWER LADDER (x + 1/x = k)', x + 8, y + 4);
+    doc.roundedRect(x + 16, y + 14, 96, 15, 3).fillAndStroke('#fef3c7', '#d97706');
+    doc.fillColor('#78350f').font(boldFont).fontSize(6.8).text('x + 1/x = k', x + 16, y + 18, { width: 96, align: 'center' });
+    doc.roundedRect(x + 132, y + 14, 114, 15, 3).fillAndStroke('#fffbeb', '#d97706');
+    doc.fillColor('#78350f').text(s('x² + 1/x² = k² - 2'), x + 132, y + 18, { width: 114, align: 'center' });
+    doc.roundedRect(x + 266, y + 14, 134, 15, 3).fillAndStroke('#fffbeb', '#d97706');
+    doc.fillColor('#78350f').text(s('x⁴ + 1/x⁴ = (k²-2)² - 2'), x + 266, y + 18, { width: 134, align: 'center' });
+    doc.fillColor('#b45309').text(s('Cube: k³ - 3k'), x + 412, y + 18);
+    doc.fillColor('#475569').font(regularFont).fontSize(6.4).text(s('Ex: x + 1/x = 3 ⇒ x² + 1/x² = 7 ⇒ x⁴ + 1/x⁴ = 47  |  x³ + 1/x³ = 18'), x + 10, y + 33, { width: width - 20, align: 'center' });
+  }
+  doc.restore();
+  return y + h + 5;
+}
+
+async function buildFormulaSheetPdfKit(sheet, pdfPath, { forceHelvetica = false } = {}) {
+  const doc = new PDFDocument({
+    size: 'A4',
+    margins: { top: 28, bottom: 32, left: 28, right: 28 },
+    bufferPages: true
+  });
+  const stream = fs.createWriteStream(pdfPath);
+  doc.pipe(stream);
+
+  const fontInfo = forceHelvetica
+    ? { regularFont: 'Helvetica', boldFont: 'Helvetica-Bold', hasUnicodeFont: false }
+    : registerPdfKitFonts(doc, false);
+  const { regularFont, boldFont, hasUnicodeFont } = fontInfo;
+  const s = (v) => sanitizePdfKitText(v, hasUnicodeFont);
+
+  const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+  const leftX = doc.page.margins.left;
+  const maxY = doc.page.height - doc.page.margins.bottom;
+  const gap = 8;
+  const colW = (pageWidth - gap) / 2;
+
+  const ensureSpace = (needed) => {
+    if (doc.y + needed > maxY) {
+      doc.addPage();
+    }
+  };
+
+  const topY = doc.y;
+  doc.save();
+  doc.roundedRect(leftX, topY, pageWidth, 48, 6).fill('#1e1b4b');
+  doc.rect(leftX, topY, pageWidth, 3.5).fill('#4f46e5');
+  doc.fillColor('#c7d2fe').font(boldFont).fontSize(7.2)
+    .text(s('EXAMVAULT AI  •  QUANTS REFERENCE HANDBOOK'), leftX + 12, topY + 9);
+  const chipLabel = sheet.isFullMaster ? 'COMPLETE MASTER SHEET' : 'TOPIC CHEAT SHEET';
+  doc.roundedRect(leftX + pageWidth - 118, topY + 7, 106, 13, 6).fill('#312e81');
+  doc.fillColor('#ffffff').font(boldFont).fontSize(6.5)
+    .text(chipLabel, leftX + pageWidth - 118, topY + 10.5, { width: 106, align: 'center' });
+  doc.fillColor('#ffffff').font(boldFont).fontSize(12.5)
+    .text(s(sheet.title), leftX + 12, topY + 23, { width: pageWidth - 24 });
+  doc.restore();
+  doc.y = topY + 56;
+
+  const measureCard = (it) => {
+    const innerW = colW - 14;
+    let h = 10;
+    doc.font(boldFont).fontSize(8);
+    h += doc.heightOfString(s(it.name), { width: innerW }) + 3;
+    if (it.concept) {
+      doc.font(regularFont).fontSize(6.9);
+      h += doc.heightOfString(s(`Idea: ${it.concept}`), { width: innerW }) + 4;
+    }
+    const lines = Array.isArray(it.formulas) ? it.formulas : [it.formula].filter(Boolean);
+    lines.forEach(line => {
+      doc.font(boldFont).fontSize(7.2);
+      h += doc.heightOfString(s(line), { width: innerW - 8 }) + 7;
+    });
+    if (it.vars) {
+      doc.font(regularFont).fontSize(6.4);
+      h += doc.heightOfString(s(`Where: ${it.vars}`), { width: innerW }) + 4;
+    }
+    if (it.example) {
+      doc.font(regularFont).fontSize(6.6);
+      h += doc.heightOfString(s(`Ex: ${it.example}`), { width: innerW - 8 }) + 7;
+    }
+    if (it.tip) {
+      doc.font(regularFont).fontSize(6.5);
+      h += doc.heightOfString(s(`Tip: ${it.tip}`), { width: innerW - 8 }) + 7;
+    }
+    return Math.ceil(h + 4);
+  };
+
+  const drawCard = (it, cx, cy, ch) => {
+    const padX = 7;
+    const innerW = colW - padX * 2;
+    doc.save();
+    doc.roundedRect(cx, cy, colW, ch, 5).fillAndStroke('#f8fafc', '#cbd5e1');
+    let cur = cy + 6;
+
+    doc.font(boldFont).fontSize(8).fillColor('#0f172a').text(s(it.name), cx + padX, cur, { width: innerW });
+    cur = doc.y + 2.5;
+
+    if (it.concept) {
+      doc.font(regularFont).fontSize(6.9).fillColor('#334155').text(s(`Idea: ${it.concept}`), cx + padX, cur, { width: innerW });
+      cur = doc.y + 3;
+    }
+
+    const lines = Array.isArray(it.formulas) ? it.formulas : [it.formula].filter(Boolean);
+    lines.forEach(line => {
+      const txt = s(line);
+      doc.font(boldFont).fontSize(7.2);
+      const th = doc.heightOfString(txt, { width: innerW - 8 }) + 5;
+      doc.roundedRect(cx + padX, cur, innerW, th, 3).fillAndStroke('#ffffff', '#cbd5e1');
+      doc.fillColor('#1e1b4b').text(txt, cx + padX + 4, cur + 2.5, { width: innerW - 8 });
+      cur += th + 2.5;
+    });
+
+    if (it.vars) {
+      doc.font(regularFont).fontSize(6.4).fillColor('#475569').text(s(`Where: ${it.vars}`), cx + padX, cur + 1, { width: innerW });
+      cur = doc.y + 3;
+    }
+
+    if (it.example) {
+      const txt = s(`Ex: ${it.example}`);
+      doc.font(regularFont).fontSize(6.6);
+      const eh = doc.heightOfString(txt, { width: innerW - 8 }) + 5;
+      doc.roundedRect(cx + padX, cur, innerW, eh, 3).fillAndStroke('#ecfdf5', '#a7f3d0');
+      doc.fillColor('#065f46').text(txt, cx + padX + 4, cur + 2.5, { width: innerW - 8 });
+      cur += eh + 2.5;
+    }
+
+    if (it.tip) {
+      const txt = s(`Tip: ${it.tip}`);
+      doc.font(regularFont).fontSize(6.5);
+      const th = doc.heightOfString(txt, { width: innerW - 8 }) + 5;
+      doc.roundedRect(cx + padX, cur, innerW, th, 3).fillAndStroke('#fffbeb', '#fde68a');
+      doc.fillColor('#92400e').text(txt, cx + padX + 4, cur + 2.5, { width: innerW - 8 });
+    }
+    doc.restore();
+  };
+
+  sheet.sections.forEach(sec => {
+    const accent = sec.accent || '#4338ca';
+    const bgTint = sec.bgTint || '#eef2ff';
+    const firstPairH = Math.max(
+      sec.items[0] ? measureCard(sec.items[0]) : 0,
+      sec.items[1] ? measureCard(sec.items[1]) : 0
+    );
+    ensureSpace(88 + firstPairH);
+
+    const secY = doc.y;
+    doc.save();
+    doc.roundedRect(leftX, secY, pageWidth, 18, 3).fill(bgTint);
+    doc.rect(leftX, secY, 3.5, 18).fill(accent);
+    doc.roundedRect(leftX + 8, secY + 3, 18, 12, 2.5).fill(accent);
+    doc.fillColor('#ffffff').font(boldFont).fontSize(7).text(s(sec.num || '01'), leftX + 8, secY + 5.5, { width: 18, align: 'center' });
+    doc.fillColor('#0f172a').font(boldFont).fontSize(8.8).text(s(sec.title), leftX + 31, secY + 4.5, { width: pageWidth - 36 });
+    doc.restore();
+    doc.y = secY + 21;
+
+    if (sec.conceptSummary) {
+      const sumTxt = s(sec.conceptSummary);
+      doc.font(regularFont).fontSize(7);
+      const sumH = doc.heightOfString(sumTxt, { width: pageWidth - 12 }) + 6;
+      doc.roundedRect(leftX, doc.y, pageWidth, sumH, 3).fillAndStroke('#f8fafc', '#e2e8f0');
+      doc.fillColor('#334155').text(sumTxt, leftX + 6, doc.y + 3, { width: pageWidth - 12 });
+      doc.y += sumH + 4;
+    }
+
+    doc.y = drawPdfKitConceptVisual(doc, sec.key, leftX, doc.y, pageWidth, s, regularFont, boldFont, accent);
+
+    for (let i = 0; i < sec.items.length; i += 2) {
+      const leftItem = sec.items[i];
+      const rightItem = sec.items[i + 1];
+      const rowH = Math.max(
+        leftItem ? measureCard(leftItem) : 0,
+        rightItem ? measureCard(rightItem) : 0
+      );
+      ensureSpace(rowH + 6);
+      const rowY = doc.y;
+      if (leftItem) drawCard(leftItem, leftX, rowY, rowH);
+      if (rightItem) drawCard(rightItem, leftX + colW + gap, rowY, rowH);
+      doc.y = rowY + rowH + 6;
+    }
+    doc.y += 4;
+  });
+
+  const hasArith = sheet.isFullMaster || sheet.sections.some(sec => sec.group === 'arithmetic');
+  const hasAdv = sheet.isFullMaster || sheet.sections.some(sec => sec.group !== 'arithmetic');
+
+  if (hasArith && sheet.quickTables && sheet.quickTables.arithmetic) {
+    const t = sheet.quickTables.arithmetic;
+    const rows = t.rows || [];
+    const tblH = 16 + 14 + rows.length * 13;
+    ensureSpace(tblH + 8);
+    let ty = doc.y;
+    doc.roundedRect(leftX, ty, pageWidth, tblH, 4).fillAndStroke('#ffffff', '#cbd5e1');
+    doc.roundedRect(leftX, ty, pageWidth, 16, 4).fill('#1e1b4b');
+    doc.fillColor('#ffffff').font(boldFont).fontSize(7.6).text(s(t.title), leftX + 8, ty + 4.5);
+    ty += 16;
+    const cW = pageWidth / (t.headers.length || 6);
+    doc.rect(leftX, ty, pageWidth, 14).fill('#f1f5f9');
+    (t.headers || []).forEach((hd, idx) => {
+      doc.fillColor('#334155').font(boldFont).fontSize(7).text(s(hd), leftX + idx * cW, ty + 3.5, { width: cW, align: 'center' });
+    });
+    ty += 14;
+    rows.forEach(r => {
+      doc.strokeColor('#e2e8f0').lineWidth(0.5).moveTo(leftX, ty).lineTo(leftX + pageWidth, ty).stroke();
+      r.forEach((cell, idx) => {
+        const isKey = idx % 2 === 0;
+        doc.font(isKey ? boldFont : regularFont).fontSize(7).fillColor(isKey ? '#1e1b4b' : '#334155')
+          .text(s(cell), leftX + idx * cW, ty + 3, { width: cW, align: 'center' });
+      });
+      ty += 13;
+    });
+    doc.y = ty + 8;
+  }
+
+  if (hasAdv && sheet.quickTables && sheet.quickTables.advance) {
+    const t = sheet.quickTables.advance;
+    const tRows = t.rows || [];
+    const tripStr = Array.isArray(t.triplets) ? t.triplets.join('   |   ') : '';
+    const tblH = 16 + 14 + tRows.length * 13 + (tripStr ? 20 : 0);
+    ensureSpace(tblH + 8);
+    let ty = doc.y;
+    doc.roundedRect(leftX, ty, pageWidth, tblH, 4).fillAndStroke('#ffffff', '#cbd5e1');
+    doc.roundedRect(leftX, ty, pageWidth, 16, 4).fill('#1e1b4b');
+    doc.fillColor('#ffffff').font(boldFont).fontSize(7.6).text(s(t.title), leftX + 8, ty + 4.5);
+    ty += 16;
+    const cW = pageWidth / (t.headers.length || 6);
+    doc.rect(leftX, ty, pageWidth, 14).fill('#f1f5f9');
+    (t.headers || []).forEach((hd, idx) => {
+      doc.fillColor('#334155').font(boldFont).fontSize(7).text(s(hd), leftX + idx * cW, ty + 3.5, { width: cW, align: 'center' });
+    });
+    ty += 14;
+    tRows.forEach(r => {
+      doc.strokeColor('#e2e8f0').lineWidth(0.5).moveTo(leftX, ty).lineTo(leftX + pageWidth, ty).stroke();
+      r.forEach((cell, idx) => {
+        doc.font(idx === 0 ? boldFont : regularFont).fontSize(7).fillColor(idx === 0 ? '#1e1b4b' : '#334155')
+          .text(s(cell), leftX + idx * cW, ty + 3, { width: cW, align: 'center' });
+      });
+      ty += 13;
+    });
+    if (tripStr) {
+      doc.rect(leftX + 1, ty, pageWidth - 2, 19).fill('#f8fafc');
+      doc.font(boldFont).fontSize(6.8).fillColor('#312e81')
+        .text(s(`Must-Know Pythagorean Triplets:   ${tripStr}`), leftX + 8, ty + 6, { width: pageWidth - 16 });
+    }
+    doc.y = ty + 24;
+  }
+
+  const range = doc.bufferedPageRange();
+  for (let p = 0; p < range.count; p++) {
+    doc.switchToPage(p);
+    doc.page.margins.bottom = 0;
+    doc.font(regularFont).fontSize(7.5).fillColor('#64748b')
+      .text(s('ExamVault AI • Quants Formula & Shortcut Handbook'), leftX, doc.page.height - 20, { width: pageWidth / 2, align: 'left', lineBreak: false });
+    doc.font(boldFont).fontSize(7.5).fillColor('#334155')
+      .text(`Page ${p + 1} of ${range.count}`, leftX + pageWidth / 2, doc.page.height - 20, { width: pageWidth / 2, align: 'right', lineBreak: false });
+  }
+
+  doc.end();
+  await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
+}
+
 /**
  * Cross-platform fallback PDF renderer using PDFKit (when no Chromium/Edge binary is installed).
  */
@@ -1609,44 +1991,8 @@ function buildPdfWithPdfKit(options, pdfPath) {
 
     // Register a Unicode TTF font if available on Windows/Linux for cleaner symbol & Tamil support
     const hasTamil = questions.some(q => /[\u0B80-\u0BFF]/.test(`${q.question || ''} ${q.optionA || ''} ${q.explanation || ''}`));
-    const fontCandidates = hasTamil ? [
-      'C:\\Windows\\Fonts\\Nirmala.ttf',
-      'C:\\Windows\\Fonts\\segoeui.ttf',
-      '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
-      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
-    ] : [
-      'C:\\Windows\\Fonts\\segoeui.ttf',
-      'C:\\Windows\\Fonts\\Nirmala.ttf',
-      'C:\\Windows\\Fonts\\arial.ttf',
-      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
-    ];
-    const boldCandidates = hasTamil ? [
-      'C:\\Windows\\Fonts\\NirmalaB.ttf',
-      'C:\\Windows\\Fonts\\segoeuib.ttf',
-      '/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf',
-      '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
-    ] : [
-      'C:\\Windows\\Fonts\\segoeuib.ttf',
-      'C:\\Windows\\Fonts\\NirmalaB.ttf',
-      'C:\\Windows\\Fonts\\arialbd.ttf',
-      '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
-    ];
-    let regularFont = 'Helvetica';
-    let boldFont = 'Helvetica-Bold';
-    for (const f of fontCandidates) {
-      if (fs.existsSync(f)) {
-        doc.registerFont('CustomRegular', f);
-        regularFont = 'CustomRegular';
-        break;
-      }
-    }
-    for (const f of boldCandidates) {
-      if (fs.existsSync(f)) {
-        doc.registerFont('CustomBold', f);
-        boldFont = 'CustomBold';
-        break;
-      }
-    }
+    const { regularFont, boldFont, hasUnicodeFont } = registerPdfKitFonts(doc, hasTamil);
+    const s = (v) => sanitizePdfKitText(v, hasUnicodeFont);
 
     const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
     const leftX = doc.page.margins.left;
@@ -1658,7 +2004,7 @@ function buildPdfWithPdfKit(options, pdfPath) {
     doc.fillColor('#c7d2fe').font(boldFont).fontSize(8.5)
       .text(`EXAMVAULT AI  •  ${isExamMode ? 'PRACTICE QUESTION PAPER' : 'STUDY GUIDE (WITH SOLUTIONS)'}`, leftX + 14, headerTop + 11, { width: pageWidth - 28 });
     doc.fillColor('#ffffff').font(boldFont).fontSize(15)
-      .text(String(title || topic || 'Question Set'), leftX + 14, headerTop + 26, { width: pageWidth - 28 });
+      .text(s(title || topic || 'Question Set'), leftX + 14, headerTop + 26, { width: pageWidth - 28 });
     doc.restore();
 
     doc.y = headerTop + 74;
@@ -1666,7 +2012,7 @@ function buildPdfWithPdfKit(options, pdfPath) {
     doc.roundedRect(leftX, doc.y, pageWidth, 24, 4).fillAndStroke('#f8fafc', '#cbd5e1');
     doc.fillColor('#334155').font(regularFont).fontSize(8.5)
       .text(
-        `Exam: ${exam || 'General'}   |   Subject: ${subject || 'Mixed'}   |   Questions: ${questions.length}   |   Date: ${dateStr}`,
+        s(`Exam: ${exam || 'General'}   |   Subject: ${subject || 'Mixed'}   |   Questions: ${questions.length}   |   Date: ${dateStr}`),
         leftX + 10, doc.y + 7, { width: pageWidth - 20 }
       );
     doc.y += 34;
@@ -1685,7 +2031,7 @@ function buildPdfWithPdfKit(options, pdfPath) {
       if (ctx && ctx !== lastCtx) {
         lastCtx = ctx;
         doc.font(boldFont).fontSize(8.5).fillColor('#0369a1').text('Directions / Passage:', leftX, doc.y);
-        doc.font(regularFont).fontSize(9).fillColor('#1e293b').text(ctx, leftX + 6, doc.y + 2, { width: pageWidth - 12 });
+        doc.font(regularFont).fontSize(9).fillColor('#1e293b').text(s(ctx), leftX + 6, doc.y + 2, { width: pageWidth - 12 });
         doc.moveDown(0.5);
         ensureSpace(95);
       } else if (!ctx) {
@@ -1695,7 +2041,7 @@ function buildPdfWithPdfKit(options, pdfPath) {
       // Question title row
       const qNumText = `Q${idx + 1}.`;
       doc.font(boldFont).fontSize(10).fillColor('#1e1b4b').text(qNumText, leftX, doc.y, { continued: true });
-      doc.font(boldFont).fontSize(10).fillColor('#0f172a').text(` ${String(q.question || '').trim()}`, { width: pageWidth });
+      doc.font(boldFont).fontSize(10).fillColor('#0f172a').text(s(` ${String(q.question || '').trim()}`), { width: pageWidth });
       doc.moveDown(0.35);
 
       const opts = [
@@ -1712,7 +2058,7 @@ function buildPdfWithPdfKit(options, pdfPath) {
         doc.font(isCorrect ? boldFont : regularFont)
           .fontSize(9.5)
           .fillColor(isCorrect ? '#047857' : '#1e293b')
-          .text(`    ${letter})  ${String(val || '').trim()}${isCorrect ? '  ✓' : ''}`, leftX, doc.y, { width: pageWidth - 10 });
+          .text(s(`    ${letter})  ${String(val || '').trim()}${isCorrect ? '  ✓' : ''}`), leftX, doc.y, { width: pageWidth - 10 });
         doc.moveDown(0.18);
       });
 
@@ -1723,11 +2069,11 @@ function buildPdfWithPdfKit(options, pdfPath) {
           .text(`    Answer: Option ${correctKey}`, leftX, doc.y);
         if (q.explanation) {
           doc.font(regularFont).fontSize(8.8).fillColor('#334155')
-            .text(`    Explanation: ${String(q.explanation).trim()}`, leftX, doc.y + 1, { width: pageWidth - 10 });
+            .text(s(`    Explanation: ${String(q.explanation).trim()}`), leftX, doc.y + 1, { width: pageWidth - 10 });
         }
         if (q.trick) {
           doc.font(regularFont).fontSize(8.5).fillColor('#92400e')
-            .text(`    Shortcut: ${String(q.trick).trim()}`, leftX, doc.y + 1, { width: pageWidth - 10 });
+            .text(s(`    Shortcut: ${String(q.trick).trim()}`), leftX, doc.y + 1, { width: pageWidth - 10 });
         }
       }
 
@@ -1768,11 +2114,11 @@ function buildPdfWithPdfKit(options, pdfPath) {
           .text(`Q${idx + 1}. Answer: ${correctKey}`, leftX, doc.y);
         if (q.explanation) {
           doc.font(regularFont).fontSize(9).fillColor('#334155')
-            .text(String(q.explanation).trim(), leftX + 12, doc.y + 2, { width: pageWidth - 12 });
+            .text(s(String(q.explanation).trim()), leftX + 12, doc.y + 2, { width: pageWidth - 12 });
         }
         if (q.trick) {
           doc.font(regularFont).fontSize(8.5).fillColor('#92400e')
-            .text(`Shortcut: ${String(q.trick).trim()}`, leftX + 12, doc.y + 2, { width: pageWidth - 12 });
+            .text(s(`Shortcut: ${String(q.trick).trim()}`), leftX + 12, doc.y + 2, { width: pageWidth - 12 });
         }
         doc.moveDown(0.5);
       });
@@ -1782,11 +2128,12 @@ function buildPdfWithPdfKit(options, pdfPath) {
     const range = doc.bufferedPageRange();
     for (let p = 0; p < range.count; p++) {
       doc.switchToPage(p);
+      doc.page.margins.bottom = 0;
       doc.font(regularFont).fontSize(8).fillColor('#64748b').text(
-        `ExamVault (${modelUsed || 'AI'})  •  Page ${p + 1} of ${range.count}`,
+        s(`ExamVault (${modelUsed || 'AI'})  •  Page ${p + 1} of ${range.count}`),
         leftX,
         doc.page.height - 30,
-        { width: pageWidth, align: 'center' }
+        { width: pageWidth, align: 'center', lineBreak: false }
       );
     }
 
@@ -1958,27 +2305,7 @@ async function generateFormulaSheetPDF({ topic = '', exam = 'SSC' } = {}) {
     ${bodyHtml}
   </body></html>`;
 
-  return renderCustomHtmlToPdf(html, `${exam}_Formula_Sheet_${topic || 'Master'}`, async (pdfPath) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 40 });
-    const stream = fs.createWriteStream(pdfPath);
-    doc.pipe(stream);
-    doc.fontSize(15).fillColor('#1e1b4b').text(sheet.title);
-    doc.moveDown(0.6);
-    sheet.sections.forEach(sec => {
-      doc.fontSize(11).fillColor('#312e81').text(`${sec.num || ''} ${sec.title}`.trim());
-      if (sec.conceptSummary) doc.fontSize(8.5).fillColor('#475569').text(sec.conceptSummary);
-      sec.items.forEach(it => {
-        const eqText = (Array.isArray(it.formulas) ? it.formulas : [it.formula]).filter(Boolean).join('  |  ');
-        doc.fontSize(9.5).fillColor('#0f172a').text(`• ${it.name}: ${eqText}`);
-        if (it.concept) doc.fontSize(8.5).fillColor('#334155').text(`   Idea: ${it.concept}`);
-        if (it.example) doc.fontSize(8.5).fillColor('#065f46').text(`   Ex: ${it.example}`);
-        if (it.tip) doc.fontSize(8.5).fillColor('#92400e').text(`   Tip: ${it.tip}`);
-      });
-      doc.moveDown(0.5);
-    });
-    doc.end();
-    await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
-  });
+  return renderCustomHtmlToPdf(html, `${exam}_Formula_Sheet_${topic || 'Master'}`, (pdfPath) => buildFormulaSheetPdfKit(sheet, pdfPath));
 }
 
 /**
@@ -2159,5 +2486,6 @@ module.exports = {
   generateVocabBoosterPDF,
   buildQuestionsHtml,
   findBrowserExecutable,
-  buildPdfWithPdfKit
+  buildPdfWithPdfKit,
+  buildFormulaSheetPdfKit
 };
