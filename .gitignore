@@ -6,6 +6,12 @@
 schedules.json
 last_generated.json
 pdf_prefs.json
+seen_questions.json
+question_history.json
+ai_prefs.json
+provider_metrics.json
+ca_digests.json
+ca_subscribers.json
 
 # Dependencies
 node_modules/

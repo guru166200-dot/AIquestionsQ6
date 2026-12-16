@@ -4,6 +4,7 @@ const os = require('os');
 const { execFile } = require('child_process');
 const { pathToFileURL } = require('url');
 const PDFDocument = require('pdfkit');
+const { renderVisualHtml, getQuantsFormulaSheet } = require('./svg_visuals');
 
 /**
  * Find an installed Chromium/Edge executable for crisp HTML-to-PDF rendering.
@@ -117,6 +118,67 @@ function getDifficultyBadgeClass(diff) {
   return 'badge-medium';
 }
 
+function buildFormulaSheetHtml(topic, exam, titleOverride = null) {
+  const sheet = getQuantsFormulaSheet(topic, exam);
+  const sectionsHtml = sheet.sections.map(sec => `
+    <div class="formula-sec">
+      <div class="formula-sec-title">${escapeHtml(sec.title)}</div>
+      <div class="formula-grid">
+        ${sec.items.map(it => `
+          <div class="formula-card">
+            <div class="formula-name">${escapeHtml(it.name)}</div>
+            <div class="formula-eq">${escapeHtml(it.formula)}</div>
+            ${it.tip ? `<div class="formula-tip">${escapeHtml(it.tip)}</div>` : ''}
+          </div>`).join('')}
+      </div>
+    </div>`).join('');
+
+  return `
+    <section class="formula-sheet-wrap">
+      <div class="section-heading">
+        <h2>${escapeHtml(titleOverride || sheet.title)}</h2>
+        <span class="section-sub">Quick Revision Cheat Sheet</span>
+      </div>
+      ${sectionsHtml}
+    </section>`;
+}
+
+function buildOmrSheetHtml(totalQuestions, title, exam) {
+  const rows = [];
+  for (let i = 1; i <= totalQuestions; i++) {
+    rows.push(`
+      <div class="omr-row">
+        <span class="omr-qnum">${String(i).padStart(2, '0')}</span>
+        <span class="omr-bubbles">
+          <span class="omr-bubble">A</span>
+          <span class="omr-bubble">B</span>
+          <span class="omr-bubble">C</span>
+          <span class="omr-bubble">D</span>
+        </span>
+      </div>`);
+  }
+
+  return `
+    <section class="omr-section page-break">
+      <div class="omr-header">
+        <div>
+          <div class="omr-title">OMR ANSWER SHEET — ${escapeHtml(exam || 'EXAMVAULT')}</div>
+          <div class="omr-sub">${escapeHtml(title || 'Practice Question Paper')} • ${totalQuestions} Questions</div>
+        </div>
+        <div class="omr-meta-box">
+          <div>Candidate: ________________________</div>
+          <div>Roll No: ____________ &nbsp; Score: _____ / ${totalQuestions}</div>
+        </div>
+      </div>
+      <div class="omr-instructions">
+        <strong>Instructions:</strong> Darken one circle completely per question using a blue/black ballpoint pen. Do not tick or cross.
+      </div>
+      <div class="omr-grid">
+        ${rows.join('')}
+      </div>
+    </section>`;
+}
+
 /**
  * Build a clean, print-ready A4 HTML document with proper alignment & page-break control.
  */
@@ -128,7 +190,10 @@ function buildQuestionsHtml({
   modelUsed,
   questions,
   mode = 'study',
-  generatedAt = new Date()
+  generatedAt = new Date(),
+  includeFormulaSheet = false,
+  includeOmr = false,
+  tocChapters = null
 }) {
   const isExamMode = mode === 'exam';
   const rawTitle = String(title || topic || `${exam || 'ExamVault'} Question Bank`);
@@ -194,17 +259,25 @@ function buildQuestionsHtml({
     }
 
     // Shared context / passage card (rendered once per group)
+    const renderedContextVisuals = new Set();
     if (contextRanges.has(idx)) {
       const range = contextRanges.get(idx);
       const label = range.start === range.end
         ? `Directions / Passage (Question ${range.start})`
         : `Directions / Common Passage (Questions ${range.start}–${range.end})`;
+      const ctxVisual = renderVisualHtml({ context: range.text, visual: q.contextVisual || (q.visual && range.end > range.start ? q.visual : null) });
+      if (ctxVisual && q.visual && range.end > range.start) renderedContextVisuals.add(idx);
       prefixHtml += `
         <div class="context-card">
           <div class="context-title">${escapeHtml(label)}</div>
           <div class="context-body">${formatStemHtml(range.text)}</div>
+          ${ctxVisual ? `<div class="visual-wrap">${ctxVisual}</div>` : ''}
         </div>`;
     }
+
+    const qVisual = !renderedContextVisuals.has(idx) && q.visual
+      ? renderVisualHtml({ visual: q.visual })
+      : (!q.context ? renderVisualHtml({ question: q.question }) : '');
 
     const useGrid = shouldUseTwoColumnOptions(q);
     const optionsList = [
@@ -259,6 +332,7 @@ function buildQuestionsHtml({
           </div>
         </div>
         <div class="q-stem">${formatStemHtml(q.question)}</div>
+        ${qVisual ? `<div class="visual-wrap">${qVisual}</div>` : ''}
         <div class="options-wrap ${useGrid ? 'options-grid' : 'options-stack'}">
           ${optionsHtml}
         </div>
@@ -274,6 +348,24 @@ function buildQuestionsHtml({
     return cardHtml;
   }).join('');
 
+  const isQuantDoc = /quant|math|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration/i.test(`${subject || ''} ${topic || ''}`);
+  const formulaHtml = (includeFormulaSheet || (isQuantDoc && includeFormulaSheet !== false))
+    ? `<div class="formula-lead-page">${buildFormulaSheetHtml(topic || subject, exam || 'ExamVault')}</div>`
+    : '';
+
+  const tocHtml = Array.isArray(tocChapters) && tocChapters.length > 0
+    ? `<section class="toc-card">
+        <div class="section-heading"><h2>Workbook Contents</h2><span class="section-sub">${tocChapters.length} Sets • ${questions.length} Questions</span></div>
+        <table class="di-table">
+          <thead><tr><th>#</th><th>Set / Topic</th><th>Exam &amp; Subject</th><th>Questions</th></tr></thead>
+          <tbody>
+            ${tocChapters.map((c, idx) => `<tr><td>${idx + 1}</td><td><b>${escapeHtml(c.title)}</b></td><td>${escapeHtml(c.exam)} • ${escapeHtml(c.subject)}</td><td>Q${c.startQ}–Q${c.endQ} (${c.count})</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </section>`
+    : '';
+
+  const omrSection = (includeOmr || isExamMode) ? buildOmrSheetHtml(questions.length, rawTitle, rawExam) : '';
   // Compact Answer Key Matrix (always included at end in Exam Mode; also handy summary in Study Mode)
   const answerCells = questions.map((q, idx) => {
     const ans = escapeHtml(String(q.correctAnswer || 'A').trim().toUpperCase());
@@ -938,6 +1030,197 @@ function buildQuestionsHtml({
     color: #64748b;
     text-align: center;
   }
+
+  /* Visuals & Data Tables */
+  .visual-wrap {
+    margin: 8px 0 10px 0;
+  }
+
+  .di-table-wrap {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #ffffff;
+    margin: 6px 0;
+  }
+
+  .di-table-title {
+    background: #eef2ff;
+    color: #1e1b4b;
+    font-weight: 700;
+    font-size: 8.8pt;
+    padding: 6px 10px;
+  }
+
+  .di-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 8.6pt;
+  }
+
+  .di-table th {
+    background: #f1f5f9;
+    color: #1e293b;
+    text-align: left;
+    padding: 5.5px 9px;
+    border-bottom: 1.5px solid #cbd5e1;
+    font-weight: 700;
+  }
+
+  .di-table td {
+    padding: 5.5px 9px;
+    border-bottom: 1px solid #e2e8f0;
+    color: #334155;
+  }
+
+  /* Formula Cheat Sheet */
+  .formula-lead-page {
+    margin-bottom: 14px;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .formula-sec {
+    margin-bottom: 10px;
+    break-inside: avoid;
+  }
+
+  .formula-sec-title {
+    font-size: 9.5pt;
+    font-weight: 700;
+    color: #312e81;
+    background: #eef2ff;
+    border-left: 3.5px solid #4338ca;
+    padding: 4px 9px;
+    border-radius: 0 5px 5px 0;
+    margin-bottom: 6px;
+  }
+
+  .formula-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .formula-card {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 6px 9px;
+    background: #f8fafc;
+    break-inside: avoid;
+  }
+
+  .formula-name {
+    font-size: 8.3pt;
+    font-weight: 700;
+    color: #1e293b;
+    margin-bottom: 2px;
+  }
+
+  .formula-eq {
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: #1e1b4b;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 4px;
+    padding: 3px 6px;
+    margin-bottom: 3px;
+  }
+
+  .formula-tip {
+    font-size: 7.7pt;
+    color: #92400e;
+  }
+
+  /* Printable OMR Bubble Sheet */
+  .omr-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    border: 1.5px solid #312e81;
+    border-radius: 8px;
+    padding: 10px 14px;
+    background: #eef2ff;
+    margin-bottom: 8px;
+  }
+
+  .omr-title {
+    font-size: 11.5pt;
+    font-weight: 800;
+    color: #1e1b4b;
+  }
+
+  .omr-sub {
+    font-size: 8.5pt;
+    color: #475569;
+    margin-top: 2px;
+  }
+
+  .omr-meta-box {
+    font-size: 8.3pt;
+    color: #1e293b;
+    line-height: 1.65;
+    text-align: right;
+  }
+
+  .omr-instructions {
+    font-size: 8.2pt;
+    color: #334155;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 5px 10px;
+    margin-bottom: 10px;
+  }
+
+  .omr-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px 10px;
+  }
+
+  .omr-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 4px 8px;
+    background: #ffffff;
+    break-inside: avoid;
+  }
+
+  .omr-qnum {
+    font-size: 8.3pt;
+    font-weight: 700;
+    color: #1e293b;
+    min-width: 22px;
+  }
+
+  .omr-bubbles {
+    display: flex;
+    gap: 5px;
+  }
+
+  .omr-bubble {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    border: 1.4px solid #334155;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 7.2pt;
+    font-weight: 700;
+    color: #334155;
+  }
+
+  .toc-card {
+    margin-bottom: 14px;
+    break-inside: avoid;
+  }
 </style>
 </head>
 <body>
@@ -980,7 +1263,10 @@ function buildQuestionsHtml({
   </header>
 
   <main>
+    ${tocHtml}
+    ${formulaHtml}
     ${questionBlocksHtml}
+    ${omrSection}
     ${answerKeySection}
     ${detailedSolutionsSection}
   </main>
@@ -1288,8 +1574,269 @@ async function generateQuestionsPDF(options) {
   return { pdfPath, fileName, engine, cleanup };
 }
 
+async function renderCustomHtmlToPdf(htmlContent, filePrefix, fallbackBuilder = null) {
+  const stamp = Date.now();
+  const baseName = sanitizeFilename(filePrefix);
+  const tempDir = path.join(os.tmpdir(), 'examvault_pdfs');
+  fs.mkdirSync(tempDir, { recursive: true });
+  const htmlPath = path.join(tempDir, `${baseName}_${stamp}.html`);
+  const pdfPath = path.join(tempDir, `${baseName}_${stamp}.pdf`);
+  const fileName = `${baseName}.pdf`;
+
+  const browserPath = findBrowserExecutable();
+  let engine = 'pdfkit';
+  if (browserPath) {
+    try {
+      fs.writeFileSync(htmlPath, htmlContent, 'utf8');
+      await renderHtmlWithBrowser(browserPath, htmlPath, pdfPath);
+      engine = path.basename(browserPath);
+    } catch (err) {
+      if (fallbackBuilder) {
+        await fallbackBuilder(pdfPath);
+        engine = 'pdfkit-fallback';
+      } else {
+        throw err;
+      }
+    }
+  } else if (fallbackBuilder) {
+    await fallbackBuilder(pdfPath);
+  } else {
+    throw new Error('No PDF browser executable found for this document type.');
+  }
+
+  return {
+    pdfPath,
+    fileName,
+    engine,
+    cleanup: () => {
+      try { if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath); } catch (e) { }
+      try { if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath); } catch (e) { }
+    }
+  };
+}
+
+/**
+ * Standalone Quants Formula & Shortcut Cheat Sheet PDF
+ */
+async function generateFormulaSheetPDF({ topic = '', exam = 'SSC' } = {}) {
+  const sheet = getQuantsFormulaSheet(topic, exam);
+  const bodyHtml = buildFormulaSheetHtml(topic, exam, sheet.title);
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${escapeHtml(sheet.title)}</title>
+  <style>
+    @page { size: A4; margin: 13mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', Arial, sans-serif; font-size: 8pt; color: #64748b; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif; }
+    body { color: #0f172a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .banner { background: linear-gradient(135deg,#1e1b4b,#4338ca); color: #fff; padding: 14px 18px; border-radius: 9px; margin-bottom: 12px; }
+    .banner h1 { font-size: 14.5pt; margin-top: 4px; }
+    .banner .sub { font-size: 8pt; color: #c7d2fe; text-transform: uppercase; letter-spacing: 0.7px; font-weight: 700; }
+    .section-heading { display: none; }
+    .formula-sec { margin-bottom: 10px; break-inside: avoid; }
+    .formula-sec-title { font-size: 9.8pt; font-weight: 700; color: #312e81; background: #eef2ff; border-left: 4px solid #4338ca; padding: 5px 10px; border-radius: 0 5px 5px 0; margin-bottom: 6px; }
+    .formula-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .formula-card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; background: #f8fafc; break-inside: avoid; }
+    .formula-name { font-size: 8.5pt; font-weight: 700; color: #1e293b; margin-bottom: 3px; }
+    .formula-eq { font-size: 8.6pt; font-weight: 600; color: #1e1b4b; background: #fff; border: 1px solid #e2e8f0; border-radius: 4px; padding: 4px 7px; margin-bottom: 3px; }
+    .formula-tip { font-size: 7.8pt; color: #92400e; }
+  </style></head><body>
+    <div class="banner"><div class="sub">ExamVault AI • Quants Reference</div><h1>${escapeHtml(sheet.title)}</h1></div>
+    ${bodyHtml}
+  </body></html>`;
+
+  return renderCustomHtmlToPdf(html, `${exam}_Formula_Sheet_${topic || 'Master'}`, async (pdfPath) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 40 });
+    const stream = fs.createWriteStream(pdfPath);
+    doc.pipe(stream);
+    doc.fontSize(15).fillColor('#1e1b4b').text(sheet.title);
+    doc.moveDown(0.6);
+    sheet.sections.forEach(sec => {
+      doc.fontSize(11).fillColor('#312e81').text(sec.title);
+      sec.items.forEach(it => {
+        doc.fontSize(9.5).fillColor('#0f172a').text(`• ${it.name}: ${it.formula}`);
+        if (it.tip) doc.fontSize(8.5).fillColor('#92400e').text(`   Tip: ${it.tip}`);
+      });
+      doc.moveDown(0.5);
+    });
+    doc.end();
+    await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
+  });
+}
+
+/**
+ * Combine multiple generated question sets into a Multi-Set Workbook PDF.
+ */
+async function generateWorkbookPDF({ title = 'ExamVault Revision Workbook', sets = [], mode = 'exam', includeOmr = true } = {}) {
+  if (!Array.isArray(sets) || sets.length === 0) {
+    throw new Error('No question sets selected for workbook.');
+  }
+
+  let runningQ = 1;
+  const tocChapters = [];
+  const combinedQuestions = [];
+
+  for (const s of sets) {
+    const qs = Array.isArray(s.questions) ? s.questions : [];
+    if (qs.length === 0) continue;
+    const startQ = runningQ;
+    const endQ = runningQ + qs.length - 1;
+    tocChapters.push({
+      title: s.title || s.topic || 'Practice Set',
+      exam: s.exam || 'General',
+      subject: s.subject || 'Mixed',
+      startQ,
+      endQ,
+      count: qs.length
+    });
+    qs.forEach(q => {
+      combinedQuestions.push({
+        ...q,
+        sectionName: `${s.exam || 'Exam'} › ${s.title || s.topic || s.subject || 'Set'}`
+      });
+    });
+    runningQ += qs.length;
+  }
+
+  if (combinedQuestions.length === 0) {
+    throw new Error('Selected sets contain no questions.');
+  }
+
+  return generateQuestionsPDF({
+    title,
+    exam: 'Multi-Set Workbook',
+    subject: `${tocChapters.length} Topics Combined`,
+    topic: title,
+    modelUsed: 'ExamVault Workbook',
+    questions: combinedQuestions,
+    mode,
+    includeFormulaSheet: false,
+    includeOmr,
+    tocChapters
+  });
+}
+
+/**
+ * Monthly Current Affairs Digest + MCQs Compilation PDF
+ */
+async function generateCurrentAffairsMonthlyPDF({ monthLabel, digests = [] } = {}) {
+  if (!Array.isArray(digests) || digests.length === 0) {
+    throw new Error('No Current Affairs digests recorded for this month yet.');
+  }
+
+  const allQuestions = [];
+  const daysHtml = digests.map(d => {
+    const startIdx = allQuestions.length + 1;
+    const qs = Array.isArray(d.questions) ? d.questions : [];
+    qs.forEach(q => allQuestions.push({ ...q, sectionName: `Digest ${d.date}` }));
+    return `
+      <div class="day-card">
+        <div class="day-head">📅 ${escapeHtml(d.date)} <span style="font-weight:500;color:#64748b;">(${d.bullets.length} Highlights • ${qs.length} MCQs)</span></div>
+        <ul class="bullet-list">
+          ${(d.bullets || []).map(b => `<li>${escapeHtml(b)}</li>`).join('')}
+        </ul>
+        ${qs.length > 0 ? `<div class="day-qs"><b>Practice MCQs (Q${startIdx}–Q${startIdx + qs.length - 1}):</b><br>
+          ${qs.map((q, idx) => `<div class="mini-q"><b>Q${startIdx + idx}.</b> ${escapeHtml(q.question)}<br><span>A) ${escapeHtml(q.optionA)} &nbsp; B) ${escapeHtml(q.optionB)} &nbsp; C) ${escapeHtml(q.optionC)} &nbsp; D) ${escapeHtml(q.optionD)}</span></div>`).join('')}
+        </div>` : ''}
+      </div>`;
+  }).join('');
+
+  const keyHtml = allQuestions.length > 0 ? `
+    <div style="page-break-before:always;">
+      <h2 style="font-size:13pt;color:#1e1b4b;border-bottom:2px solid #312e81;padding-bottom:4px;margin-bottom:10px;">Answer Key &amp; Explanations</h2>
+      ${allQuestions.map((q, idx) => `<div class="sol-item"><b>Q${idx + 1}. Answer: ${escapeHtml(q.correctAnswer)}</b> — ${escapeHtml(q.explanation || '')}</div>`).join('')}
+    </div>` : '';
+
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Current Affairs Monthly — ${escapeHtml(monthLabel)}</title>
+  <style>
+    @page { size: A4; margin: 14mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', Arial, sans-serif; font-size: 8pt; color: #64748b; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif; }
+    body { color: #0f172a; line-height: 1.48; font-size: 9.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .banner { background: linear-gradient(135deg,#1e1b4b,#0369a1); color: #fff; padding: 15px 18px; border-radius: 9px; margin-bottom: 14px; }
+    .banner h1 { font-size: 15pt; margin-top: 3px; }
+    .day-card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 11px 14px; margin-bottom: 11px; break-inside: avoid; }
+    .day-head { font-weight: 700; font-size: 10.5pt; color: #1e1b4b; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px; margin-bottom: 7px; }
+    .bullet-list { padding-left: 18px; margin-bottom: 8px; }
+    .bullet-list li { margin-bottom: 3px; }
+    .day-qs { background: #f8fafc; border-radius: 6px; padding: 8px 10px; border: 1px solid #e2e8f0; }
+    .mini-q { margin-top: 6px; font-size: 9pt; }
+    .sol-item { border: 1px solid #e2e8f0; border-radius: 6px; padding: 7px 10px; margin-bottom: 6px; font-size: 9pt; break-inside: avoid; }
+  </style></head><body>
+    <div class="banner"><div style="font-size:8pt;color:#bae6fd;font-weight:700;letter-spacing:0.6px;">EXAMVAULT • MONTHLY CURRENT AFFAIRS COMPILATION</div><h1>${escapeHtml(monthLabel)} Digest &amp; Question Bank</h1><div style="font-size:8.5pt;color:#e0f2fe;margin-top:3px;">${digests.length} Daily Digests • ${allQuestions.length} Practice MCQs</div></div>
+    ${daysHtml}
+    ${keyHtml}
+  </body></html>`;
+
+  return renderCustomHtmlToPdf(html, `Current_Affairs_${monthLabel}`, async (pdfPath) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 40 });
+    const stream = fs.createWriteStream(pdfPath);
+    doc.pipe(stream);
+    doc.fontSize(15).text(`Current Affairs Compilation — ${monthLabel}`);
+    doc.moveDown(0.6);
+    digests.forEach(d => {
+      doc.fontSize(11).text(d.date);
+      (d.bullets || []).forEach(b => doc.fontSize(9.5).text(`• ${b}`));
+      doc.moveDown(0.4);
+    });
+    doc.end();
+    await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
+  });
+}
+
+/**
+ * Daily Vocab / Thirukkural Booster PDF
+ */
+async function generateVocabBoosterPDF({ title, medium = 'English', items = [], questions = [] } = {}) {
+  const cardsHtml = (items || []).map((it, idx) => `
+    <div class="vocab-card">
+      <div class="vocab-head"><span class="vocab-idx">#${idx + 1}</span> <b>${escapeHtml(it.term || it.kural || '')}</b></div>
+      <div class="vocab-meaning">${escapeHtml(it.meaning || '')}</div>
+      ${it.extra ? `<div class="vocab-extra">${escapeHtml(it.extra)}</div>` : ''}
+    </div>`).join('');
+
+  const qsHtml = (questions || []).map((q, idx) => `
+    <div class="q-mini">
+      <div><b>Q${idx + 1}.</b> ${escapeHtml(q.question)}</div>
+      <div class="q-opts">A) ${escapeHtml(q.optionA)} &nbsp;|&nbsp; B) ${escapeHtml(q.optionB)} &nbsp;|&nbsp; C) ${escapeHtml(q.optionC)} &nbsp;|&nbsp; D) ${escapeHtml(q.optionD)}</div>
+      <div class="q-ans">✓ Answer: <b>${escapeHtml(q.correctAnswer)}</b> — ${escapeHtml(q.explanation || '')}</div>
+    </div>`).join('');
+
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${escapeHtml(title)}</title>
+  <style>
+    @page { size: A4; margin: 13mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI','Nirmala UI',Arial,sans-serif; font-size: 8pt; color: #64748b; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif; }
+    body { color: #0f172a; font-size: 9.4pt; line-height: 1.48; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .banner { background: linear-gradient(135deg,#312e81,#7c3aed); color: #fff; padding: 13px 16px; border-radius: 9px; margin-bottom: 12px; }
+    .banner h1 { font-size: 14pt; margin-top: 3px; }
+    .vocab-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+    .vocab-card { border: 1px solid #cbd5e1; border-left: 3.5px solid #7c3aed; border-radius: 6px; padding: 8px 10px; background: #f8fafc; break-inside: avoid; }
+    .vocab-head { font-size: 9.6pt; color: #1e1b4b; margin-bottom: 3px; }
+    .vocab-idx { background: #ede9fe; color: #5b21b6; font-size: 7.8pt; font-weight: 700; padding: 1px 5px; border-radius: 4px; margin-right: 4px; }
+    .vocab-meaning { font-size: 8.8pt; color: #334155; }
+    .vocab-extra { font-size: 8.2pt; color: #0369a1; margin-top: 3px; }
+    .q-mini { border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; margin-bottom: 7px; break-inside: avoid; }
+    .q-opts { margin: 4px 0; color: #334155; font-size: 8.8pt; }
+    .q-ans { color: #047857; font-size: 8.6pt; }
+  </style></head><body>
+    <div class="banner"><div style="font-size:8pt;color:#ddd6fe;font-weight:700;">EXAMVAULT DAILY BOOSTER (${escapeHtml(medium)})</div><h1>${escapeHtml(title)}</h1></div>
+    <div class="vocab-grid">${cardsHtml}</div>
+    ${qsHtml ? `<h2 style="font-size:11.5pt;color:#1e1b4b;margin-bottom:8px;border-bottom:1.5px solid #312e81;padding-bottom:3px;">Practice Drill</h2>${qsHtml}` : ''}
+  </body></html>`;
+
+  return renderCustomHtmlToPdf(html, title || 'Daily_Booster', async (pdfPath) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 40 });
+    const stream = fs.createWriteStream(pdfPath);
+    doc.pipe(stream);
+    doc.fontSize(14).text(title || 'Daily Booster');
+    (items || []).forEach((it, idx) => doc.fontSize(9.5).text(`${idx + 1}. ${it.term || it.kural} — ${it.meaning}`));
+    doc.end();
+    await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
+  });
+}
+
 module.exports = {
   generateQuestionsPDF,
+  generateFormulaSheetPDF,
+  generateWorkbookPDF,
+  generateCurrentAffairsMonthlyPDF,
+  generateVocabBoosterPDF,
   buildQuestionsHtml,
   findBrowserExecutable,
   buildPdfWithPdfKit

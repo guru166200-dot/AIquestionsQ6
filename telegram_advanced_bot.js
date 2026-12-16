@@ -17,7 +17,40 @@ const fs = require('fs');
 const cron = require('node-cron');
 const http = require('http'); // Required for health checks on Render
 require('dotenv').config();
-const { generateQuestionsPDF } = require('./pdf_exporter');
+const {
+  generateQuestionsPDF,
+  generateFormulaSheetPDF,
+  generateWorkbookPDF,
+  generateCurrentAffairsMonthlyPDF,
+  generateVocabBoosterPDF,
+  findBrowserExecutable
+} = require('./pdf_exporter');
+const {
+  loadFeatureStores,
+  filterNewQuestions,
+  recordSeenQuestions,
+  getRecentSeenHints,
+  getSeenCount,
+  clearSeenQuestions,
+  addQuestionSetToHistory,
+  getUserQuestionHistory,
+  getHistorySetById,
+  getUserPreferredEngine,
+  setUserPreferredEngine,
+  getProviderOrderForUser,
+  recordProviderLatency,
+  getAllProviderMetrics,
+  getMonthKey,
+  getDateKey,
+  saveDailyCaDigest,
+  getCaDigestForDate,
+  getMonthlyCaDigests,
+  getAvailableCaMonths,
+  isUserSubscribedToCa,
+  toggleUserCaSubscription
+} = require('./features_store');
+const { renderVisualToPng, getQuantsFormulaSheet } = require('./svg_visuals');
+const { createCbtSession, handleCbtHttpRequest } = require('./cbt_webapp');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 let NOTION_KEY = process.env.NOTION_API_KEY;
@@ -121,8 +154,12 @@ const pinnedMessagesMap = new Map();
 // Last generated question sets per user for on-demand PDF export
 const lastGeneratedSets = new Map();
 
-// Per-user PDF export preferences: { chatId: { autoExport: boolean, defaultMode: 'exam'|'study' } }
+// Per-user PDF export preferences: { chatId: { autoExport: boolean, defaultMode: 'exam'|'study', includeOmr: boolean, includeFormulaSheet: boolean } }
 const userPdfPrefs = new Map();
+
+// Speedrun timer state & workbook selection state per chat
+const speedrunTimers = new Map();
+const workbookSelections = new Map(); // chatId -> Set of history IDs
 
 function savePinnedTokens() {
   try {
@@ -699,7 +736,8 @@ function loadPdfPrefs() {
 }
 
 function getPdfPref(chatId) {
-  return userPdfPrefs.get(chatId) || { autoExport: true, defaultMode: 'exam' };
+  const base = { autoExport: true, defaultMode: 'exam', includeOmr: true, includeFormulaSheet: true };
+  return { ...base, ...(userPdfPrefs.get(chatId) || {}) };
 }
 
 function cacheGeneratedQuestionSet(chatId, payload) {
@@ -715,14 +753,17 @@ function cacheGeneratedQuestionSet(chatId, payload) {
   };
   lastGeneratedSets.set(chatId, entry);
   saveLastGeneratedSets();
+  addQuestionSetToHistory(chatId, entry);
+  recordSeenQuestions(chatId, payload.questions, entry.topic);
   return entry;
 }
 
-async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyProgress = true) {
+async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyProgress = true, extraOpts = {}) {
   if (!payload || !Array.isArray(payload.questions) || payload.questions.length === 0) {
     throw new Error('No questions available to export.');
   }
 
+  const pref = getPdfPref(chatId);
   let waitMsg = null;
   if (notifyProgress) {
     waitMsg = await bot.sendMessage(
@@ -736,10 +777,12 @@ async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyPro
   try {
     generated = await generateQuestionsPDF({
       ...payload,
-      mode
+      mode,
+      includeOmr: extraOpts.includeOmr !== undefined ? extraOpts.includeOmr : (mode === 'exam' ? pref.includeOmr : false),
+      includeFormulaSheet: extraOpts.includeFormulaSheet !== undefined ? extraOpts.includeFormulaSheet : pref.includeFormulaSheet
     });
 
-    const modeTitle = mode === 'exam' ? 'Practice Paper (Answer Key at End)' : 'Study Guide (With Solutions)';
+    const modeTitle = mode === 'exam' ? 'Practice Paper (OMR + Answer Key)' : 'Study Guide (With Solutions)';
     const caption =
       `📄 <b>${escapeHTML(payload.title || payload.topic || 'Generated Questions')}</b>\n` +
       `🏛️ <b>Exam:</b> ${escapeHTML(payload.exam || 'General')} | 📚 <b>Subject:</b> ${escapeHTML(payload.subject || 'Mixed')}\n` +
@@ -761,9 +804,418 @@ async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyPro
   }
 }
 
+async function sendQuestionVisualIfAny(chatId, q) {
+  try {
+    const browserPath = findBrowserExecutable();
+    if (!browserPath || !q) return;
+    const vis = await renderVisualToPng(q, browserPath);
+    if (!vis) return;
+    try {
+      await bot.sendPhoto(chatId, fs.createReadStream(vis.pngPath), {
+        caption: `📊 <b>Question Diagram / Data Visual</b>`,
+        parse_mode: 'HTML'
+      });
+    } finally {
+      vis.cleanup();
+    }
+  } catch (e) {
+    console.warn('[Visual PNG] Failed:', e.message);
+  }
+}
+
+function getCbtUrl(sid) {
+  const port = process.env.PORT || 10000;
+  const publicBase = (process.env.WEBAPP_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+  if (publicBase) return `${publicBase}/cbt?sid=${sid}`;
+  return `http://localhost:${port}/cbt?sid=${sid}`;
+}
+
+function getCbtButtonForSession(sid, label = '🖥️ Launch CBT Simulator') {
+  const url = getCbtUrl(sid);
+  if (url.startsWith('https://')) {
+    return { text: label, web_app: { url } };
+  }
+  return { text: label, url };
+}
+
+function createCbtFromPayload(chatId, payload, durationMinutes = null) {
+  const session = createCbtSession({
+    chatId,
+    title: payload.title || payload.topic || `${payload.exam} CBT Test`,
+    exam: payload.exam || 'General',
+    subject: payload.subject || 'Mixed',
+    topic: payload.topic || payload.title || 'Practice',
+    durationMinutes,
+    questions: payload.questions || []
+  });
+  return { session, url: getCbtUrl(session.sid) };
+}
+
+function showAiEngineMenu(chatId, messageId = null) {
+  const pref = getUserPreferredEngine(chatId);
+  const metrics = getAllProviderMetrics();
+  const labels = { auto: '🤖 Auto (Smart Failover)', gemini: '🔵 Gemini AI', groq: '🟣 Groq Cloud', openrouter: '🌐 OpenRouter', openai: '🟢 OpenAI ChatGPT' };
+
+  let text = `⚙️ <b>Preferred AI Engine & Latency Monitor</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+    `<b>Current Preferred Engine:</b> ${labels[pref] || pref}\n\n` +
+    `<b>📊 Live Provider Telemetry:</b>\n`;
+
+  for (const key of ['gemini', 'groq', 'openrouter', 'openai']) {
+    const m = metrics[key];
+    const rate = m.requests > 0 ? `${Math.round((m.successes / m.requests) * 100)}%` : 'N/A';
+    const avg = m.avgLatencyMs > 0 ? `${m.avgLatencyMs}ms` : '-';
+    const last = m.lastLatencyMs > 0 ? `${m.lastLatencyMs}ms` : '-';
+    const dot = m.lastStatus === 'OK' ? '🟢' : (m.lastStatus === 'FAIL' ? '🔴' : '⚪');
+    text += `${dot} <b>${key.toUpperCase()}</b> — Avg: <code>${avg}</code> | Last: <code>${last}</code> | OK: <code>${rate}</code> (${m.requests} calls)\n`;
+  }
+
+  text += `\n<i>Select which engine to prioritize first (automatic failover still protects you if it hits rate limits):</i>`;
+
+  const keyboard = {
+    inline_keyboard: [
+      [{ text: `${pref === 'auto' ? '✅ ' : ''}🤖 Auto (Smart Failover)`, callback_data: 'set_ai_engine_auto' }],
+      [
+        { text: `${pref === 'gemini' ? '✅ ' : ''}🔵 Gemini`, callback_data: 'set_ai_engine_gemini' },
+        { text: `${pref === 'groq' ? '✅ ' : ''}🟣 Groq`, callback_data: 'set_ai_engine_groq' }
+      ],
+      [
+        { text: `${pref === 'openrouter' ? '✅ ' : ''}🌐 OpenRouter`, callback_data: 'set_ai_engine_openrouter' },
+        { text: `${pref === 'openai' ? '✅ ' : ''}🟢 OpenAI`, callback_data: 'set_ai_engine_openai' }
+      ],
+      [{ text: '🔄 Refresh Telemetry', callback_data: 'ai_engine_menu' }],
+      [{ text: '🔙 Back to Settings', callback_data: 'settings' }]
+    ]
+  };
+
+  if (messageId) {
+    bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: keyboard }).catch(() => { });
+  } else {
+    bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: keyboard });
+  }
+}
+
+function showWorkbookMenu(chatId, messageId = null) {
+  const history = getUserQuestionHistory(chatId);
+  if (history.length === 0) {
+    const msg = `📚 <b>Multi-Set Workbook Builder</b>\n\nNo saved question sets yet. Generate 2 or more quizzes/tests first, then combine them into one Workbook PDF!`;
+    if (messageId) bot.editMessageText(msg, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '🔙 Back', callback_data: 'pdf_export_menu' }]] } }).catch(() => { });
+    else bot.sendMessage(chatId, msg, { parse_mode: 'HTML' });
+    return;
+  }
+
+  let selected = workbookSelections.get(chatId);
+  if (!selected) {
+    selected = new Set(history.slice(0, Math.min(3, history.length)).map(h => h.id));
+    workbookSelections.set(chatId, selected);
+  }
+
+  const chosenSets = history.filter(h => selected.has(h.id));
+  const totalQs = chosenSets.reduce((acc, s) => acc + (s.questions?.length || 0), 0);
+
+  let text = `📚 <b>Multi-Set Workbook PDF Builder</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+    `Tap sets below to toggle inclusion in your compiled Workbook PDF (with Table of Contents + OMR Sheet):\n\n` +
+    `📌 <b>Selected:</b> ${chosenSets.length} sets (${totalQs} questions)`;
+
+  const keyboard = history.slice(0, 8).map(item => {
+    const isSel = selected.has(item.id);
+    const label = `${isSel ? '✅' : '⬜'} ${item.exam}: ${(item.title || item.topic).slice(0, 26)} (${item.questions.length} Qs)`;
+    return [{ text: label, callback_data: `wb_toggle_${item.id}` }];
+  });
+
+  if (chosenSets.length > 0) {
+    keyboard.push([
+      { text: '📋 Export Workbook (Paper + OMR)', callback_data: 'wb_export_exam' },
+      { text: '📝 Export Workbook (Study)', callback_data: 'wb_export_study' }
+    ]);
+  }
+  keyboard.push([{ text: '🔙 Back to PDF Menu', callback_data: 'pdf_export_menu' }]);
+
+  if (messageId) {
+    bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } }).catch(() => { });
+  } else {
+    bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+  }
+}
+
+function showFormulaMenu(chatId, messageId = null) {
+  const text = `📐 <b>Quants Formula & Shortcut Cheat Sheets</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+    `Download a crisp, printable 1-page Formula & Shortcut PDF for any Quantitative Aptitude category, or type <code>/formulas &lt;topic&gt;</code>:`;
+  const keyboard = {
+    inline_keyboard: [
+      [{ text: '🏆 Complete Quants Master Sheet (All Topics)', callback_data: 'formula_pdf_master' }],
+      [
+        { text: '📊 % / Ratio / Avg', callback_data: 'formula_pdf_percentage' },
+        { text: '💰 Profit / SI / CI', callback_data: 'formula_pdf_profit' }
+      ],
+      [
+        { text: '🚂 Time, Work & Speed', callback_data: 'formula_pdf_work_speed' },
+        { text: '📐 Mensuration & Geometry', callback_data: 'formula_pdf_mensuration' }
+      ],
+      [{ text: '🔢 Algebra, Trig & Number System', callback_data: 'formula_pdf_algebra' }],
+      [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
+    ]
+  };
+  if (messageId) bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: keyboard }).catch(() => { });
+  else bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: keyboard });
+}
+
+async function sendFormulaSheetPdfToChat(chatId, topic = '', exam = 'SSC') {
+  const wait = await bot.sendMessage(chatId, `📐 <b>Preparing Formula Cheat Sheet PDF...</b>`, { parse_mode: 'HTML' }).catch(() => null);
+  let res = null;
+  try {
+    res = await generateFormulaSheetPDF({ topic, exam });
+    await bot.sendDocument(
+      chatId,
+      fs.createReadStream(res.pdfPath),
+      { caption: `📐 <b>${escapeHTML(exam)} Quants Formula &amp; Shortcut Cheat Sheet</b>${topic ? `\nTopic: ${escapeHTML(topic)}` : ''}`, parse_mode: 'HTML' },
+      { filename: res.fileName, contentType: 'application/pdf' }
+    );
+  } finally {
+    if (res) res.cleanup();
+    if (wait) bot.deleteMessage(chatId, wait.message_id).catch(() => { });
+  }
+}
+
+function clearSpeedrunTimer(chatId) {
+  const t = speedrunTimers.get(chatId);
+  if (t) {
+    clearTimeout(t);
+    speedrunTimers.delete(chatId);
+  }
+}
+
+function scheduleSpeedrunTimeout(chatId, qIndex) {
+  clearSpeedrunTimer(chatId);
+  const quiz = activeQuizzes.get(chatId);
+  if (!quiz || !quiz.isSpeedrun || quiz.current !== qIndex) return;
+  const limitMs = (quiz.speedLimitSec || 30) * 1000;
+  const handle = setTimeout(() => {
+    const active = activeQuizzes.get(chatId);
+    if (!active || !active.isSpeedrun || active.current !== qIndex) return;
+    active.speedStats = active.speedStats || { fast: 0, onTime: 0, slowOrTimedOut: 0 };
+    active.speedStats.slowOrTimedOut++;
+    active.wrongAnswers = active.wrongAnswers || [];
+    active.wrongAnswers.push({ q: active.questions[qIndex], userAnswer: 'TIMEOUT' });
+    active.totalTime = (active.totalTime || 0) + (active.speedLimitSec || 30);
+    active.current++;
+
+    bot.sendMessage(chatId, `⏰ <b>Time Up (${active.speedLimitSec}s) on Q${qIndex + 1}!</b> Moving on...`, { parse_mode: 'HTML' });
+    if (active.current < active.questions.length) {
+      active.questionStartTime = Date.now();
+      const nextQ = active.questions[active.current];
+      sendQuestionVisualIfAny(chatId, nextQ);
+      bot.sendMessage(chatId, formatQuestion(nextQ, active.current + 1, active.questions.length) + `\n⚡ <b>Speed Limit:</b> <code>${active.speedLimitSec}s</code>`, {
+        parse_mode: 'HTML',
+        reply_markup: getAnswerKeyboard()
+      });
+      scheduleSpeedrunTimeout(chatId, active.current);
+    } else {
+      clearSpeedrunTimer(chatId);
+      const pct = Math.round((active.score / active.questions.length) * 100);
+      recordQuizStats(chatId, active.exam, active.subject, active.score, active.questions.length);
+      bot.sendMessage(
+        chatId,
+        `⚡ <b>Speedrun Complete!</b>\n━━━━━━━━━━━━━━━━━━━━\n🏆 <b>Score:</b> ${active.score}/${active.questions.length} (${pct}%)\n` +
+        `⚡ Fast: ${active.speedStats.fast} | 🏃 On-Time: ${active.speedStats.onTime} | ⏰ Timed-Out/Slow: ${active.speedStats.slowOrTimedOut}`,
+        { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
+      );
+      activeQuizzes.delete(chatId);
+    }
+  }, limitMs);
+  speedrunTimers.set(chatId, handle);
+}
+
+async function generateDailyCaDigestPayload(dateKey = getDateKey()) {
+  const existing = getCaDigestForDate(dateKey);
+  if (existing && existing.bullets && existing.bullets.length > 0) return existing;
+
+  const sysPrompt = `You are a Current Affairs Editor for SSC, RRB, TNPSC & Banking exams.
+Generate today's (${dateKey}) high-yield Current Affairs Digest in strict JSON:
+{
+  "bullets": ["Concise exam-relevant fact 1", "Fact 2", "Fact 3", "Fact 4", "Fact 5"],
+  "questions": [
+    {
+      "type": "Direct",
+      "question": "Exam-standard Current Affairs MCQ",
+      "optionA": "Option A",
+      "optionB": "Option B",
+      "optionC": "Option C",
+      "optionD": "Option D",
+      "correctAnswer": "A",
+      "explanation": "✅ Correct: ... ❌ Others: ...",
+      "difficulty": "Moderate",
+      "trick": "",
+      "pyqTag": "Current Affairs ${dateKey}"
+    }
+  ]
+}
+Include 5 crisp bullets and 5 MCQs.`;
+
+  let raw = null;
+  let modelUsed = 'ExamVault AI';
+  const geminiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
+  if (geminiKey) {
+    for (const model of ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-flash-latest']) {
+      try {
+        const res = await axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+          { contents: [{ parts: [{ text: sysPrompt }] }], generationConfig: { responseMimeType: 'application/json' } },
+          { timeout: 30000 }
+        );
+        raw = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (raw) { modelUsed = `Gemini (${model})`; break; }
+      } catch (e) { }
+    }
+  }
+  if (!raw) {
+    const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
+    if (groqKey) {
+      try {
+        const resp = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+          model: 'qwen/qwen3.8-27b',
+          messages: [{ role: 'user', content: sysPrompt }]
+        }, { headers: { Authorization: `Bearer ${groqKey}`, 'Content-Type': 'application/json' }, timeout: 30000 });
+        raw = resp.data?.choices?.[0]?.message?.content;
+        modelUsed = 'Groq (qwen3.8-27b)';
+      } catch (e) { }
+    }
+  }
+
+  let parsed = null;
+  try {
+    const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    parsed = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
+  } catch (e) { }
+
+  if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+    const fallback = await generateQuestions('Current Affairs 2025-2026', 'SSC', 'Current Affairs', 5);
+    if (!fallback) return null;
+    return saveDailyCaDigest({
+      date: dateKey,
+      bullets: fallback.questions.map(q => q.explanation ? q.explanation.split('.')[0] : q.question),
+      questions: fallback.questions,
+      modelUsed: fallback.modelUsed
+    });
+  }
+
+  return saveDailyCaDigest({
+    date: dateKey,
+    bullets: parsed.bullets || [],
+    questions: sanitizeAndValidateQuestions(parsed.questions),
+    modelUsed
+  });
+}
+
+async function generateVocabOrKuralBooster(chatId, modeType = 'auto') {
+  const med = getUserMedium(chatId);
+  const isTamil = modeType === 'tamil' || (modeType === 'auto' && med === 'Tamil');
+  const title = isTamil ? 'திருக்குறள் & பொதுத் தமிழ் தினசரி தொகுப்பு' : 'Daily Exam Vocabulary, Idioms & OWS Booster';
+
+  const prompt = isTamil
+    ? `Generate a TNPSC General Tamil & Thirukkural Daily Booster in STRICT JSON ONLY:
+{
+  "items": [
+    { "term": "திருக்குறள் அல்லது இலக்கணச் சொல்", "meaning": "தெளிவான பொருள் / விளக்கம் (தமிழில்)", "extra": "அதிகாரம் / எண் / எடுத்துக்காட்டு" }
+  ],
+  "questions": [
+    { "question": "TNPSC தரத் தமிழ் வினா", "optionA": "...", "optionB": "...", "optionC": "...", "optionD": "...", "correctAnswer": "A", "explanation": "✅ சரியான விடை: ..." }
+  ]
+}
+Include 6 items (3 Thirukkural + 3 Tamil Vocab/Ilakkiyam) and 5 TNPSC MCQs purely in Tamil.`
+    : `Generate an SSC & Banking English Daily Vocabulary Booster in STRICT JSON ONLY:
+{
+  "items": [
+    { "term": "Advanced Exam Word / Idiom / OWS", "meaning": "Clear meaning + usage example", "extra": "Synonyms / Antonyms" }
+  ],
+  "questions": [
+    { "question": "SSC/Bank exam standard Synonym/Idiom/OWS MCQ", "optionA": "...", "optionB": "...", "optionC": "...", "optionD": "...", "correctAnswer": "A", "explanation": "✅ Correct: ..." }
+  ]
+}
+Include 6 high-frequency exam vocabulary/idiom items and 5 MCQs.`;
+
+  let raw = null;
+  const geminiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
+  if (geminiKey) {
+    for (const model of ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-flash-latest']) {
+      try {
+        const res = await axios.post(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+          { contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json' } },
+          { timeout: 30000 }
+        );
+        raw = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (raw) break;
+      } catch (e) { }
+    }
+  }
+  if (!raw) {
+    const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
+    if (groqKey) {
+      const resp = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
+        model: 'qwen/qwen3.8-27b',
+        messages: [{ role: 'user', content: prompt }]
+      }, { headers: { Authorization: `Bearer ${groqKey}`, 'Content-Type': 'application/json' }, timeout: 30000 });
+      raw = resp.data?.choices?.[0]?.message?.content;
+    }
+  }
+
+  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  const parsed = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const questions = sanitizeAndValidateQuestions(parsed.questions || []);
+
+  let msgText = `📖 <b>${escapeHTML(title)}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n`;
+  items.forEach((it, idx) => {
+    msgText += `<b>${idx + 1}. ${escapeHTML(it.term)}</b>\n• ${escapeHTML(it.meaning)}${it.extra ? `\n<i>${escapeHTML(it.extra)}</i>` : ''}\n\n`;
+  });
+
+  await bot.sendMessage(chatId, msgText, { parse_mode: 'HTML' });
+
+  generateVocabBoosterPDF({ title, medium: isTamil ? 'Tamil' : 'English', items, questions }).then(async pdfRes => {
+    try {
+      await bot.sendDocument(
+        chatId,
+        fs.createReadStream(pdfRes.pdfPath),
+        { caption: `📄 <b>${escapeHTML(title)} — Printable Booster PDF</b>`, parse_mode: 'HTML' },
+        { filename: pdfRes.fileName, contentType: 'application/pdf' }
+      );
+    } finally {
+      pdfRes.cleanup();
+    }
+  }).catch(() => { });
+
+  if (questions.length > 0) {
+    cacheGeneratedQuestionSet(chatId, {
+      title,
+      exam: isTamil ? 'TNPSC' : 'SSC',
+      subject: isTamil ? 'Tamil' : 'English',
+      topic: title,
+      modelUsed: 'ExamVault Booster',
+      questions
+    });
+    activeQuizzes.set(chatId, {
+      questions,
+      current: 0,
+      score: 0,
+      topic: title,
+      subject: isTamil ? 'Tamil' : 'English',
+      exam: isTamil ? 'TNPSC' : 'SSC',
+      modelUsed: 'ExamVault Booster',
+      wrongAnswers: [],
+      questionStartTime: Date.now(),
+      totalTime: 0
+    });
+    bot.sendMessage(chatId, formatQuestion(questions[0], 1, questions.length), {
+      parse_mode: 'HTML',
+      reply_markup: getAnswerKeyboard()
+    });
+  }
+}
+
 function showPdfExportMenu(chatId, messageId = null) {
   const cached = lastGeneratedSets.get(chatId);
   const bookmarks = userBookmarks.get(chatId) || [];
+  const history = getUserQuestionHistory(chatId);
   const pref = getPdfPref(chatId);
 
   let text = `📄 <b>Export Questions to Aligned PDF</b>\n━━━━━━━━━━━━━━━━━━━━\n`;
@@ -773,23 +1225,34 @@ function showPdfExportMenu(chatId, messageId = null) {
       `• <b>Exam / Subject:</b> ${escapeHTML(cached.exam)} › ${escapeHTML(cached.subject)}\n` +
       `• <b>Questions:</b> ${cached.questions.length} MCQs\n\n`;
   } else {
-    text += `<i>No recently generated question set cached yet. Generate a test or export your bookmarked questions below.</i>\n\n`;
+    text += `<i>No recently generated question set cached yet. Generate a test or export your saved history/bookmarks below.</i>\n\n`;
   }
 
-  text += `⚙️ <b>Auto-Export on Generation:</b> ${pref.autoExport ? '🟢 ON' : '🔴 OFF'} ` +
-    `(${pref.defaultMode === 'study' ? 'Study Guide' : 'Exam Paper'})`;
+  text += `⚙️ <b>Auto-Export:</b> ${pref.autoExport ? '🟢 ON' : '🔴 OFF'} (${pref.defaultMode === 'study' ? 'Study Guide' : 'Exam Paper'})\n` +
+    `🔘 <b>Printable OMR Sheet:</b> ${pref.includeOmr ? '🟢 ON' : '🔴 OFF'} | 📐 <b>Quants Formula Sheet:</b> ${pref.includeFormulaSheet ? '🟢 ON' : '🔴 OFF'}`;
 
   const keyboard = [];
   if (cached && cached.questions && cached.questions.length > 0) {
     keyboard.push([{ text: '📝 Study Guide PDF (Inline Solutions)', callback_data: 'pdf_export_study' }]);
-    keyboard.push([{ text: '📋 Exam Paper PDF (Key & Solutions at End)', callback_data: 'pdf_export_exam' }]);
+    keyboard.push([{ text: '📋 Exam Paper PDF (OMR + Key at End)', callback_data: 'pdf_export_exam' }]);
+  }
+  if (history.length >= 2) {
+    keyboard.push([{ text: `📚 Multi-Set Workbook PDF (${history.length} saved sets)`, callback_data: 'workbook_menu' }]);
   }
   if (bookmarks.length > 0) {
     keyboard.push([{ text: `🔖 Export ${bookmarks.length} Bookmarked Qs to PDF`, callback_data: 'pdf_export_bookmarks' }]);
   }
   keyboard.push([
+    { text: '📐 Quants Formula PDF', callback_data: 'formula_pdf_master' },
+    { text: '📰 Monthly CA PDF', callback_data: 'monthly_ca_pdf' }
+  ]);
+  keyboard.push([
     { text: pref.autoExport ? '📄 Auto-PDF: ON' : '📄 Auto-PDF: OFF', callback_data: 'toggle_auto_pdf' },
-    { text: pref.defaultMode === 'study' ? '🔄 Auto Style: Study' : '🔄 Auto Style: Paper', callback_data: 'toggle_auto_pdf_mode' }
+    { text: pref.defaultMode === 'study' ? '🔄 Style: Study' : '🔄 Style: Paper', callback_data: 'toggle_auto_pdf_mode' }
+  ]);
+  keyboard.push([
+    { text: pref.includeOmr ? '🔘 OMR Sheet: ON' : '🔘 OMR Sheet: OFF', callback_data: 'toggle_pdf_omr' },
+    { text: pref.includeFormulaSheet ? '📐 Auto Formula: ON' : '📐 Auto Formula: OFF', callback_data: 'toggle_pdf_formula' }
   ]);
   keyboard.push([{ text: '🎯 Generate New Questions', callback_data: 'take_test' }]);
   keyboard.push([{ text: '🔙 Main Menu', callback_data: 'main_menu' }]);
@@ -903,6 +1366,7 @@ loadExamDates();
 loadFlashcards();
 loadLastGeneratedSets();
 loadPdfPrefs();
+loadFeatureStores();
 
 
 // ==================== NOTION HELPERS ====================
@@ -2319,6 +2783,16 @@ async function startPyqSession(chatId, examKey, year) {
     };
 
     activeMockExams.set(chatId, session);
+    const pyqCbt = createCbtFromPayload(chatId, {
+      title: examTitle,
+      exam: catalog.name,
+      subject: 'Official PYQ Papers',
+      topic: examTitle,
+      durationMinutes: catalog.duration,
+      questions: allQuestions
+    }, catalog.duration);
+    session.cbtUrl = pyqCbt.url;
+    session.cbtSid = pyqCbt.session.sid;
 
     // Save PYQ paper questions to Notion Vault with progress animation & direct URL link
     const pyqSubject = `Official PYQ Papers`;
@@ -2350,8 +2824,14 @@ async function startPyqSession(chatId, examKey, year) {
       `⏱️ Time Limit: <b>${catalog.duration} minutes</b>\n` +
       `🔖 Marking: <b>${catalog.marking.positive > 0 ? '+' + catalog.marking.positive : catalog.marking.positive} Correct${catalog.marking.negative > 0 ? ' | -' + catalog.marking.negative.toFixed(2) + ' Wrong' : ' | No Negative'}</b>\n\n` +
       `<i>Get ready! Your ${year} paper simulation begins now...</i>\n\n` +
+      `🖥️ <b>CBT Simulator Link:</b> <code>${escapeHTML(session.cbtUrl || '')}</code>\n` +
       `<b>📝 Starting Question 1...</b>`,
-      { chat_id: chatId, message_id: statusMsg.message_id, parse_mode: 'HTML' }
+      {
+        chat_id: chatId,
+        message_id: statusMsg.message_id,
+        parse_mode: 'HTML',
+        reply_markup: session.cbtSid ? { inline_keyboard: [[getCbtButtonForSession(session.cbtSid, '🖥️ Open CBT Exam Simulator')]] } : undefined
+      }
     ).catch(() => { });
 
     setTimeout(() => renderMockQuestion(chatId, null), 1500);
@@ -2415,6 +2895,10 @@ SECTION RULES — Quantitative Aptitude / Mathematics:
   3. Perform exact arithmetic without calculation mistakes (e.g., CI = 10000 * 0.21 = Rs. 2,100).
   4. Place the exact calculated value in the option indicated by 'correctAnswer'.
   5. Distractors (remaining 3 options) must be close-range plausible mathematical traps (5-20% margin). NEVER put random unrealistic numbers.
+• VISUALS FOR DI / GEOMETRY: When generating Data Interpretation (Bar/Pie/Line/Table) or Geometry (Triangle/Circle/Rectangle) questions, optionally include a structured "visual" object in each question JSON so real SVG charts/diagrams/tables render in PDFs and quizzes:
+  - Chart: {"type":"bar|line|pie","title":"Sales (Cr)","labels":["2021","2022","2023"],"values":[40,55,70],"unit":"Cr"}
+  - Table: {"type":"table","title":"Production Table","headers":["Year","A","B"],"rows":[["2022","120","150"],["2023","140","160"]]}
+  - Geometry: {"type":"geometry","shape":"triangle|right_triangle|circle|rectangle","title":"Triangle ABC","labels":{"A":"A","B":"B","C":"C","base":"12 cm","height":"5 cm"}}
 • In 'explanation', present the step-by-step mathematical derivation showing formula, substitution, and final result with units.`,
 
     'English': `
@@ -2726,7 +3210,7 @@ async function generateMockSectionQuestions(exam, section, subject, count, patte
   };
 }
 
-function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = "", medium = 'Tamil') {
+function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = "", medium = 'Tamil', excludeHints = []) {
   const isCurrentAffairs = (subject || '').toLowerCase().includes('current affairs');
   const yearRange = isCurrentAffairs ? '2024 to 2026' : '2000 to 2026';
   const isBankSetBased = isBankSetBasedHelper(exam, topic);
@@ -2741,11 +3225,15 @@ function getSystemPrompt(exam, subject, topic, count, pastedText = null, seed = 
     const quantMediumNote = (exam === 'TNPSC' && medium === 'Tamil')
       ? '\n• TAMIL MEDIUM QUANTS: Write all word problems, numbers/units, options, and step-by-step calculations in clear authentic Tamil (தமிழ் மொழி).'
       : '';
+    const isDiOrGeo = /di|data interpretation|bar|pie|line|table|geometry|mensuration|triangle|circle/i.test(String(topic || ''));
+    const visualHint = isDiOrGeo
+      ? '\n  5. VISUAL DIAGRAM/CHART: Include a "visual" JSON object on DI/Geometry questions: {"type":"bar|line|pie|table|geometry","shape":"triangle|right_triangle|circle|rectangle","title":"...","labels":[...],"values":[...],"headers":[...],"rows":[[...]],"unit":""}.'
+      : '';
     specificGuidance = `
 • QUANTITATIVE APTITUDE / MATHS STRICT RULES (${exam}):
   1. Generate ONLY real mathematical, numerical, algebraic, geometric, trigonometric, mensuration, or arithmetic word problems (or Data Interpretation / Number Series / Quadratic Equations when matching the topic).
   2. STRICTLY BANNED: Do NOT generate GS/UPSC-style multi-statement questions ("Consider the following statements: 1... 2... 3... / 1 and 2 only"), Assertion (A) & Reason (R) questions, or Match-the-Following theory questions. Every question must require solving a mathematical problem!${/data\s*sufficiency|quantity/i.test(String(topic || '')) ? '\n  3. Exception for Data Sufficiency / Quantity Comparison: follow standard Bank Data Sufficiency or Quantity I / II format.' : ''}
-  4. Show exact formula, step-by-step calculation, and final units in "explanation". All 4 options must be realistic close numerical/algebraic values.${quantMediumNote}`;
+  4. Show exact formula, step-by-step calculation, and final units in "explanation". All 4 options must be realistic close numerical/algebraic values.${visualHint}${quantMediumNote}`;
   } else if (isReason) {
     specificGuidance = `• REASONING (${exam}): Unambiguous logical/analytical questions (Puzzles, Seating, Syllogisms, Coding-Decoding, Series, Blood Relations, Direction Sense, Analogies, Inequalities) with step-by-step proof in explanation. Avoid GK/History statement questions.`;
   } else if (exam === 'Bank') {
@@ -2800,6 +3288,9 @@ Do NOT use English words or English alphabets in question text, options, or expl
 
   const setInstruction = isBankSetBased ? `\n• BANK SET-BASED: Provide 1 shared "context" passage for every set of 5 questions.` : '';
   const sourceInstruction = pastedText ? `\n• SOURCE TEXT: Generate questions ONLY from this provided text:\n${pastedText}\n` : '';
+  const zeroRepeatInstruction = Array.isArray(excludeHints) && excludeHints.length > 0
+    ? `\n• ZERO-REPEAT GUARD: Do NOT repeat or closely rephrase these previously generated questions:\n  - ${excludeHints.join('\n  - ')}\n`
+    : '';
 
   return `You are a Senior Question Paper Setter creating official MCQs for ${exam} examination (${subject}).
 Generate EXACTLY ${count} high-standard multiple-choice questions for topic: "${topic}".
@@ -2811,7 +3302,7 @@ MANDATORY RULES:
 3. "correctAnswer" MUST be EXACTLY ONE uppercase letter: "A", "B", "C", or "D".
 ${statementRulesBlock} "explanation" MUST clearly explain why the correct option is right AND why wrong options are incorrect.
 ${allowStatementTypes ? '7' : '6'}. DOUBLE CHECK ACCURACY: The letter in "correctAnswer" MUST strictly point to the option key containing the correct facts AND match the explanation!
-${specificGuidance}${setInstruction}${sourceInstruction}
+${specificGuidance}${setInstruction}${sourceInstruction}${zeroRepeatInstruction}
 ${allowStatementTypes ? '8' : '7'}. STRICT JSON OUTPUT ONLY. Start with { immediately. No markdown fences.
 
 JSON FORMAT:
@@ -2847,14 +3338,13 @@ function getUserPrompt(exam, subject, topic, count, pastedText = null, seed = ""
 
 
 /**
- * Generate questions using Gemini API (with multiple model version fallbacks)
+ * Generate questions using Gemini API (with multiple model version fallbacks & latency tracking)
  */
-async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
+async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil', excludeHints = []) {
   const geminiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
   if (!geminiKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
 
-  // Active fast models
   const allModels = [
     'gemini-2.5-flash',
     'gemini-3.5-flash',
@@ -2868,12 +3358,13 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
     : allModels;
 
   for (const model of modelsToTry) {
+    const t0 = Date.now();
     try {
       console.log(`Trying Gemini model: ${model}...`);
       const response = await axios.post(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
         {
-          systemInstruction: { parts: [{ text: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) }] },
+          systemInstruction: { parts: [{ text: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) }] },
           contents: [{ role: 'user', parts: [{ text: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }] }],
           generationConfig: {
             responseMimeType: 'application/json',
@@ -2889,6 +3380,7 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
         const text = data.candidates[0].content.parts[0].text;
         const parsed = safeParseJSON(text);
         if (parsed && parsed.questions && parsed.questions.length > 0) {
+          recordProviderLatency('gemini', true, Date.now() - t0);
           console.log(`✅ Success with Gemini model: ${model}`);
           LAST_WORKING_GEMINI_MODEL = model;
 
@@ -2899,11 +3391,13 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
           const tokenUsage = { promptTokens: p, completionTokens: c, totalTokens: t };
 
           recordTokenUsage(`Gemini (${model})`, tokenUsage);
-          return { questions: parsed.questions, tokenUsage };
+          return { questions: parsed.questions, modelUsed: `Gemini (${model})`, tokenUsage };
         }
       }
+      recordProviderLatency('gemini', false, Date.now() - t0, `${model}: empty JSON`);
     } catch (error) {
       const errorMsg = error.response?.data?.error?.message || error.message;
+      recordProviderLatency('gemini', false, Date.now() - t0, errorMsg);
       console.warn(`⚠️ Model ${model} failed: ${errorMsg}`);
       if (model === LAST_WORKING_GEMINI_MODEL) {
         LAST_WORKING_GEMINI_MODEL = null;
@@ -2915,15 +3409,16 @@ async function generateQuestionsWithGemini(topic, exam, subject, count = 10, pas
 }
 
 /**
- * Generate questions using ChatGPT API
+ * Generate questions using ChatGPT API (with latency tracking)
  */
-async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
+async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil', excludeHints = []) {
   const openaiKey = process.env.OPENAI_API_KEY || OPENAI_API_KEY;
   if (!openaiKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
   const models = ['gpt-4o-mini', 'gpt-4o', 'gpt-3.5-turbo'];
 
   for (const model of models) {
+    const t0 = Date.now();
     try {
       console.log(`Trying ChatGPT model: ${model}...`);
       const response = await axios.post(
@@ -2932,7 +3427,7 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
           model: model,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) },
             { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
           ]
         },
@@ -2950,6 +3445,7 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
         const text = data.choices[0].message.content;
         const parsed = safeParseJSON(text);
         if (parsed && parsed.questions && parsed.questions.length > 0) {
+          recordProviderLatency('openai', true, Date.now() - t0);
           console.log(`✅ Success with ChatGPT model: ${model}`);
 
           const usage = data.usage || {};
@@ -2962,7 +3458,9 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
           return { questions: parsed.questions, modelUsed: `ChatGPT (${model})`, tokenUsage };
         }
       }
+      recordProviderLatency('openai', false, Date.now() - t0, `${model}: empty JSON`);
     } catch (error) {
+      recordProviderLatency('openai', false, Date.now() - t0, error.message);
       console.warn(`⚠️ ChatGPT model ${model} failed: ${error.message}`);
     }
   }
@@ -2971,21 +3469,21 @@ async function generateQuestionsWithChatGPT(topic, exam, subject, count = 10, pa
 }
 
 /**
- * Generate questions with Groq API
+ * Generate questions with Groq API (with latency tracking)
  */
-async function generateQuestionsWithGroq(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
+async function generateQuestionsWithGroq(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil', excludeHints = []) {
   const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
   if (!groqKey) return null;
   const seed = customSeed || Date.now().toString(36);
-  // Put qwen/qwen3.8-27b first as it produces excellent Tamil and English JSON output
   const models = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
   for (const model of models) {
+    const t0 = Date.now();
     try {
       console.log(`Trying Groq model: ${model}...`);
       const response = await axios.post('https://api.groq.com/openai/v1/chat/completions', {
         model,
         messages: [
-          { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+          { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) },
           { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
         ],
         max_tokens: 3500,
@@ -2994,6 +3492,7 @@ async function generateQuestionsWithGroq(topic, exam, subject, count = 10, paste
       const text = response.data.choices[0]?.message?.content;
       const parsed = safeParseJSON(text);
       if (parsed && parsed.questions && parsed.questions.length > 0) {
+        recordProviderLatency('groq', true, Date.now() - t0);
         console.log(`✅ Success with Groq model: ${model}`);
 
         const usage = response.data.usage || {};
@@ -3005,17 +3504,20 @@ async function generateQuestionsWithGroq(topic, exam, subject, count = 10, paste
         recordTokenUsage(`Groq (${model})`, tokenUsage);
         return { questions: parsed.questions, modelUsed: `Groq (${model})`, tokenUsage };
       }
+      recordProviderLatency('groq', false, Date.now() - t0, `${model}: empty JSON`);
     } catch (error) {
-      console.warn(`⚠️ Groq model ${model} failed: ${error.response?.data?.error?.message || error.message}`);
+      const msg = error.response?.data?.error?.message || error.message;
+      recordProviderLatency('groq', false, Date.now() - t0, msg);
+      console.warn(`⚠️ Groq model ${model} failed: ${msg}`);
     }
   }
   return null;
 }
 
 /**
- * Generate questions using OpenRouter API
+ * Generate questions using OpenRouter API (with latency tracking)
  */
-async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil') {
+async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil', excludeHints = []) {
   const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
   if (!openrouterKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
@@ -3028,6 +3530,7 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
   ];
 
   for (const model of models) {
+    const t0 = Date.now();
     try {
       console.log(`Trying OpenRouter model: ${model}...`);
       const response = await axios.post(
@@ -3036,7 +3539,7 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
           model: model,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium) },
+            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) },
             { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
           ]
         },
@@ -3056,6 +3559,7 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
         const text = data.choices[0].message.content;
         const parsed = safeParseJSON(text);
         if (parsed && parsed.questions && parsed.questions.length > 0) {
+          recordProviderLatency('openrouter', true, Date.now() - t0);
           console.log(`✅ Success with OpenRouter model: ${model}`);
 
           const usage = data.usage || {};
@@ -3068,7 +3572,9 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
           return { questions: parsed.questions, modelUsed: `OpenRouter (${model})`, tokenUsage };
         }
       }
+      recordProviderLatency('openrouter', false, Date.now() - t0, `${model}: empty JSON`);
     } catch (error) {
+      recordProviderLatency('openrouter', false, Date.now() - t0, error.message);
       console.warn(`⚠️ OpenRouter model ${model} failed: ${error.message}`);
     }
   }
@@ -3077,41 +3583,32 @@ async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10,
 }
 
 /**
- * Generate a single set/batch of questions with resilient multi-model failover
+ * Generate a single set/batch of questions respecting user's preferred AI engine & automatic failover
  */
-async function generateSingleSetQuestions(topic, exam, subject, count = 5, pastedText = null, batchIndex = 0, medium = 'Tamil') {
+async function generateSingleSetQuestions(topic, exam, subject, count = 5, pastedText = null, batchIndex = 0, medium = 'Tamil', chatId = null) {
   const seed = Date.now().toString(36) + `_b${batchIndex}_` + Math.random().toString(36).substring(2, 7);
+  const excludeHints = chatId ? getRecentSeenHints(chatId, topic, 6) : [];
+  const providerOrder = getProviderOrderForUser(chatId);
 
-  console.log(`[Set ${batchIndex + 1}] Attempting Gemini AI for ${count} question(s) (Medium: ${medium})...`);
-  let geminiResult = await generateQuestionsWithGemini(topic, exam, subject, count, pastedText, seed, medium);
-  if (geminiResult && geminiResult.questions && geminiResult.questions.length > 0) {
-    console.log(`[Set ${batchIndex + 1}] ✅ Gemini successful.`);
-    return {
-      questions: geminiResult.questions,
-      modelUsed: `Gemini (${LAST_WORKING_GEMINI_MODEL || 'auto'})`,
-      tokenUsage: geminiResult.tokenUsage
-    };
-  }
+  const runners = {
+    gemini: () => generateQuestionsWithGemini(topic, exam, subject, count, pastedText, seed, medium, excludeHints),
+    groq: () => generateQuestionsWithGroq(topic, exam, subject, count, pastedText, seed, medium, excludeHints),
+    openrouter: () => generateQuestionsWithOpenRouter(topic, exam, subject, count, pastedText, seed, medium, excludeHints),
+    openai: () => generateQuestionsWithChatGPT(topic, exam, subject, count, pastedText, seed, medium, excludeHints)
+  };
 
-  console.log(`[Set ${batchIndex + 1}] ⚠️ Gemini unavailable. Falling back to Groq...`);
-  const groqResult = await generateQuestionsWithGroq(topic, exam, subject, count, pastedText, seed, medium);
-  if (groqResult && groqResult.questions && groqResult.questions.length > 0) {
-    console.log(`[Set ${batchIndex + 1}] ✅ Groq successful.`);
-    return groqResult;
-  }
-
-  console.log(`[Set ${batchIndex + 1}] ⚠️ Groq unavailable. Falling back to OpenRouter...`);
-  const openRouterResult = await generateQuestionsWithOpenRouter(topic, exam, subject, count, pastedText, seed, medium);
-  if (openRouterResult && openRouterResult.questions && openRouterResult.questions.length > 0) {
-    console.log(`[Set ${batchIndex + 1}] ✅ OpenRouter successful.`);
-    return openRouterResult;
-  }
-
-  console.log(`[Set ${batchIndex + 1}] ⚠️ OpenRouter unavailable. Falling back to ChatGPT...`);
-  const chatGptResult = await generateQuestionsWithChatGPT(topic, exam, subject, count, pastedText, seed, medium);
-  if (chatGptResult && chatGptResult.questions && chatGptResult.questions.length > 0) {
-    console.log(`[Set ${batchIndex + 1}] ✅ ChatGPT successful.`);
-    return chatGptResult;
+  for (const prov of providerOrder) {
+    const fn = runners[prov];
+    if (!fn) continue;
+    console.log(`[Set ${batchIndex + 1}] Attempting ${prov.toUpperCase()} for ${count} Qs (Medium: ${medium})...`);
+    const res = await fn();
+    if (res && res.questions && res.questions.length > 0) {
+      return {
+        questions: res.questions,
+        modelUsed: res.modelUsed || `${prov} (auto)`,
+        tokenUsage: res.tokenUsage
+      };
+    }
   }
 
   console.log(`[Set ${batchIndex + 1}] ❌ All AI models failed for this set.`);
@@ -3119,8 +3616,7 @@ async function generateSingleSetQuestions(topic, exam, subject, count = 5, paste
 }
 
 /**
- * Set-by-set batch generation to prevent AI timeouts/truncation when users request large question counts.
- * Breaks total requested count into 5-question sets and combines them seamlessly.
+ * Set-by-set batch generation with Zero-Repeat Question Guard
  */
 async function generateQuestions(topic, exam, subject, count = 10, pastedText = null, onProgress = null, chatId = null, medium = 'Tamil') {
   const BATCH_SIZE = 5;
@@ -3130,11 +3626,11 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
   let combinedTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let modelsUsedSet = new Set();
   let remaining = count;
+  const sessionSeenBatch = [];
 
   console.log(`🚀 Starting set-by-set generation for total ${count} question(s) in ${totalBatches} set(s) (Medium: ${medium})...`);
 
   for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
-    // Check for user cancellation before starting batch
     if (chatId && topicInput.get(chatId)?.cancelled) {
       console.log(`🛑 Generation cancelled by user ${chatId} before set ${batchIndex + 1}`);
       return null;
@@ -3146,17 +3642,24 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
       onProgress(allQuestions.length, count, batchIndex + 1, totalBatches);
     }
 
-    const batchResult = await generateSingleSetQuestions(topic, exam, subject, currentBatchCount, pastedText, batchIndex, medium);
+    const batchResult = await generateSingleSetQuestions(topic, exam, subject, currentBatchCount, pastedText, batchIndex, medium, chatId);
 
-    // Check cancellation again right after API call completes
     if (chatId && topicInput.get(chatId)?.cancelled) {
       console.log(`🛑 Generation cancelled by user ${chatId} during set ${batchIndex + 1}`);
       return null;
     }
 
     if (batchResult && batchResult.questions && batchResult.questions.length > 0) {
-      allQuestions.push(...batchResult.questions);
-      remaining -= batchResult.questions.length;
+      // Zero-Repeat Guard: filter against seen history + current batch
+      const { fresh, duplicatesRemoved } = filterNewQuestions(chatId, batchResult.questions);
+      const deduped = fresh.filter(q => !sessionSeenBatch.some(prev => prev.question === q.question));
+      if (duplicatesRemoved > 0) {
+        console.log(`[Zero-Repeat Guard] Filtered ${duplicatesRemoved} previously seen question(s).`);
+      }
+      const accepted = deduped.length > 0 ? deduped : batchResult.questions;
+      sessionSeenBatch.push(...accepted);
+      allQuestions.push(...accepted);
+      remaining -= accepted.length;
 
       if (batchResult.modelUsed) {
         modelsUsedSet.add(batchResult.modelUsed);
@@ -3175,7 +3678,6 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
       if (allQuestions.length === 0) {
         return null;
       }
-      // Return what we generated so far if at least one set succeeded
       break;
     }
   }
@@ -3185,10 +3687,14 @@ async function generateQuestions(topic, exam, subject, count = 10, pastedText = 
     return null;
   }
 
+  const finalQuestions = allQuestions.slice(0, count);
+  if (chatId) {
+    recordSeenQuestions(chatId, finalQuestions, topic);
+  }
   const modelUsed = Array.from(modelsUsedSet).join(', ') || 'AI Assistant';
 
   return {
-    questions: allQuestions.slice(0, count),
+    questions: finalQuestions,
     modelUsed,
     tokenUsage: combinedTokenUsage
   };
@@ -3488,6 +3994,14 @@ function getMainKeyboard(chatId) {
       { text: '📋 Paster', callback_data: 'paster' }
     ],
     [
+      { text: '⚡ Speedrun Drill', callback_data: 'speedrun_menu' },
+      { text: '📖 Vocab & Kural', callback_data: 'vocab_menu' }
+    ],
+    [
+      { text: '📐 Formulas PDF', callback_data: 'formula_menu' },
+      { text: '🖥️ CBT WebApp', callback_data: 'cbt_menu' }
+    ],
+    [
       { text: '📄 Export PDF', callback_data: 'pdf_export_menu' }
     ]
   ];
@@ -3527,9 +4041,14 @@ function getQuickSubjectKeyboard(exam, medium = 'Tamil') {
 function getSettingsKeyboard(chatId = null) {
   const tnpscMed = chatId ? getUserMedium(chatId) : 'Tamil';
   const medLabel = tnpscMed === 'Tamil' ? '🔴 தமிழ் வழி (Tamil)' : '🔵 English';
+  const prefEngine = chatId ? getUserPreferredEngine(chatId).toUpperCase() : 'AUTO';
+  const caSub = chatId ? isUserSubscribedToCa(chatId) : true;
   return {
     inline_keyboard: [
       [{ text: `🌐 TNPSC Medium: ${medLabel}`, callback_data: 'toggle_tnpsc_medium' }],
+      [{ text: `⚙️ Preferred AI Engine: ${prefEngine}`, callback_data: 'ai_engine_menu' }],
+      [{ text: `📰 7:30 AM CA Digest: ${caSub ? '🟢 ON' : '🔴 OFF'}`, callback_data: 'toggle_ca_sub' }],
+      [{ text: '🛡️ Zero-Repeat Guard Status', callback_data: 'zero_repeat_menu' }],
       [{ text: '🔍 Check Connections', callback_data: 'test_connections' }],
       [{ text: '📄 PDF Export & Auto-Export Settings', callback_data: 'pdf_export_menu' }],
       [{ text: '🔗 Update Notion Key', callback_data: 'update_notion_key' }],
@@ -4362,6 +4881,16 @@ async function startMockOrPyqSession(chatId, patternKey, count = null, title = n
     };
 
     activeMockExams.set(chatId, session);
+    const mockCbt = createCbtFromPayload(chatId, {
+      title: examTitle,
+      exam: pattern.name,
+      subject: isPyq ? 'Official PYQ Papers' : 'Mock Exam',
+      topic: examTitle,
+      durationMinutes: pattern.durationMinutes || 60,
+      questions: allQuestions
+    }, session.isExpress ? Math.round((pattern.durationMinutes || 60) * 0.25) : (pattern.durationMinutes || 60));
+    session.cbtUrl = mockCbt.url;
+    session.cbtSid = mockCbt.session.sid;
 
     // Save Full Mock / Express Mock / PYQ questions to Notion with saving animation & direct URL link
     const dateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
@@ -4489,6 +5018,7 @@ function renderMockQuestion(chatId, messageId = null) {
         { text: '🔴 D', callback_data: 'mock_ans_D' }
       ],
       [{ text: '⏭️ Skip Question', callback_data: 'mock_ans_SKIP' }],
+      session.cbtSid ? [getCbtButtonForSession(session.cbtSid, '🖥️ Open CBT Web Simulator')] : [],
       !pattern.hasSectionalTimer && session.sections.length > 1 ? [{ text: '📌 Switch Section', callback_data: 'mock_switch_sec_menu' }] : [],
       [{ text: '🛑 Submit & Finish Exam Early', callback_data: 'mock_finish_early' }]
     ].filter(r => r.length > 0)
@@ -4914,16 +5444,129 @@ bot.onText(/\/(?:pdf|export)/, (msg) => {
   showPdfExportMenu(chatId);
 });
 
+bot.onText(/\/formulas?(?:\s+(.+))?/, async (msg, match) => {
+  const chatId = msg.chat.id;
+  const topic = match && match[1] ? match[1].trim() : '';
+  if (!topic) {
+    showFormulaMenu(chatId);
+    return;
+  }
+  sendFormulaSheetPdfToChat(chatId, topic, 'ExamVault').catch(err => {
+    bot.sendMessage(chatId, `❌ Formula PDF error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  });
+});
+
+bot.onText(/\/speedrun(?:\s+(\d+))?/, (msg, match) => {
+  const chatId = msg.chat.id;
+  const sec = match && match[1] ? Math.max(15, Math.min(120, parseInt(match[1], 10))) : 30;
+  topicInput.set(chatId, { step: 'speedrun_exam', speedLimitSec: sec });
+  bot.sendMessage(
+    chatId,
+    `⚡ <b>Rapid-Fire Speed Drill (${sec}s / Question)</b>\n━━━━━━━━━━━━━━━━━━━━\nSelect an Exam to start a 10-question timed sprint:`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🎖️ SSC', callback_data: `sr_exam_SSC_${sec}` }, { text: '🚂 RRB', callback_data: `sr_exam_RRB_${sec}` }],
+          [{ text: '🏛️ TNPSC', callback_data: `sr_exam_TNPSC_${sec}` }, { text: '🏦 Bank', callback_data: `sr_exam_Bank_${sec}` }],
+          [{ text: '⚙️ JE', callback_data: `sr_exam_JE_${sec}` }],
+          [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
+        ]
+      }
+    }
+  );
+});
+
+bot.onText(/\/vocab/, async (msg) => {
+  const chatId = msg.chat.id;
+  bot.sendMessage(chatId, '📖 <b>Generating Today\'s Vocab / Thirukkural Booster...</b>', { parse_mode: 'HTML' });
+  generateVocabOrKuralBooster(chatId, 'auto').catch(err => {
+    bot.sendMessage(chatId, `❌ Booster error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  });
+});
+
+bot.onText(/\/cadigest/, async (msg) => {
+  const chatId = msg.chat.id;
+  const wait = await bot.sendMessage(chatId, '📰 <b>Fetching Today\'s Morning Current Affairs Digest...</b>', { parse_mode: 'HTML' });
+  const digest = await generateDailyCaDigestPayload(getDateKey());
+  bot.deleteMessage(chatId, wait.message_id).catch(() => { });
+  if (!digest) {
+    return bot.sendMessage(chatId, '⚠️ Could not generate Current Affairs digest right now.');
+  }
+  const text = `🌅 <b>Daily Current Affairs Digest (${digest.date})</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+    digest.bullets.map((b, i) => `${i + 1}. ${escapeHTML(b)}`).join('\n\n') +
+    `\n\n<i>Use /monthlyca for the full Monthly Compilation PDF!</i>`;
+  bot.sendMessage(chatId, text, {
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '🎯 Practice Today\'s 5 CA MCQs', callback_data: 'ca_digest_quiz_today' }],
+        [{ text: '📄 Download Monthly CA PDF', callback_data: 'monthly_ca_pdf' }]
+      ]
+    }
+  });
+});
+
+bot.onText(/\/monthlyca/, async (msg) => {
+  const chatId = msg.chat.id;
+  const monthKey = getMonthKey();
+  const digests = getMonthlyCaDigests(monthKey);
+  if (digests.length === 0) {
+    await bot.sendMessage(chatId, '📰 <b>No digests saved this month yet — generating today\'s digest first...</b>', { parse_mode: 'HTML' });
+    await generateDailyCaDigestPayload(getDateKey());
+  }
+  const updated = getMonthlyCaDigests(monthKey);
+  if (updated.length === 0) return bot.sendMessage(chatId, '⚠️ No Current Affairs digests available yet.');
+  const wait = await bot.sendMessage(chatId, `📄 <b>Compiling ${monthKey} Current Affairs PDF...</b>`, { parse_mode: 'HTML' });
+  let res = null;
+  try {
+    res = await generateCurrentAffairsMonthlyPDF({ monthLabel: monthKey, digests: updated });
+    await bot.sendDocument(
+      chatId,
+      fs.createReadStream(res.pdfPath),
+      { caption: `📰 <b>Monthly Current Affairs Compilation (${monthKey})</b>\n📅 ${updated.length} daily digests included`, parse_mode: 'HTML' },
+      { filename: res.fileName, contentType: 'application/pdf' }
+    );
+  } finally {
+    if (res) res.cleanup();
+    bot.deleteMessage(chatId, wait.message_id).catch(() => { });
+  }
+});
+
+bot.onText(/\/workbook/, (msg) => {
+  showWorkbookMenu(msg.chat.id);
+});
+
+bot.onText(/\/cbt/, (msg) => {
+  const chatId = msg.chat.id;
+  const cached = lastGeneratedSets.get(chatId);
+  if (!cached || !cached.questions || cached.questions.length === 0) {
+    return bot.sendMessage(chatId, '🖥️ <b>CBT WebApp Simulator</b>\n\nGenerate a test or mock exam first, then tap <b>Launch CBT Simulator</b>!', { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) });
+  }
+  const { session, url } = createCbtFromPayload(chatId, cached);
+  bot.sendMessage(
+    chatId,
+    `🖥️ <b>CBT Simulator Ready!</b>\n━━━━━━━━━━━━━━━━━━━━\n📝 <b>Test:</b> ${escapeHTML(cached.title)}\n🔢 <b>Questions:</b> ${cached.questions.length}\n🔗 <b>URL:</b> <code>${escapeHTML(url)}</code>`,
+    { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[getCbtButtonForSession(session.sid, '🚀 Launch CBT Interface')]] } }
+  );
+});
+
 bot.onText(/\/help/, (msg) => {
   const chatId = msg.chat.id;
   const helpText = `
 🎯 <b>ExamVault Bot Command Reference</b>
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 <b>📚 Practice & Exams:</b>
-• <code>/schedule</code> — Schedule a test for tonight / 7 AM
+• <code>/schedule</code> — Schedule one-time or recurring daily tests & topic queues
 • <code>/mock</code> — Start a full-length timed mock exam
 • <code>/pyq</code> — Practice official Previous Year Question papers
-• <code>/pdf</code> — Export generated questions to aligned PDF
+• <code>/speedrun [sec]</code> — Rapid-fire timed sprint (default 30s/Q)
+• <code>/cbt</code> — Launch TCS iON / IBPS style CBT WebApp simulator
+• <code>/pdf</code> — Export aligned PDF (OMR, Formula Sheet, Study/Paper)
+• <code>/workbook</code> — Combine multiple saved sets into one Workbook PDF
+• <code>/formulas [topic]</code> — Download Quants Formula & Shortcut Cheat Sheet PDF
+• <code>/vocab</code> — Daily English Vocab / TNPSC Thirukkural booster + PDF
+• <code>/cadigest</code> &amp; <code>/monthlyca</code> — Daily CA digest &amp; Monthly Compilation PDF
 • <code>/currentaffairs</code> — Instant 5 Current Affairs 2025-2026 MCQs
 • <code>/flashcard</code> — Formula & key fact revision cards
 
@@ -5269,7 +5912,7 @@ Please enter the number of Sets (e.g., 1, 2, 3).
     return;
   }
 
-  // Step 5: Time -> Finalize Schedule
+  // Step 5: Time -> Ask One-Time vs Recurring Mode (or save edit_time_only directly)
   if (input.step === 5) {
     const timeStr = msg.text.trim();
     const [hrStr, minStr] = timeStr.split(':');
@@ -5281,26 +5924,73 @@ Please enter the number of Sets (e.g., 1, 2, 3).
       return;
     }
 
+    const timeHHMM = `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
     const scheduledDate = new Date();
     scheduledDate.setHours(hours, mins, 0, 0);
-    // If the scheduled time is strictly in the past (by more than a minute), move to tomorrow
     if (scheduledDate.getTime() + 60000 < Date.now()) {
       scheduledDate.setDate(scheduledDate.getDate() + 1);
     }
 
+    input.timeHHMM = timeHHMM;
+    input.scheduledDate = scheduledDate;
+
+    if (input.isTimeOnlyEdit && userSchedules.has(chatId)) {
+      const existing = userSchedules.get(chatId);
+      existing.scheduledFor = scheduledDate;
+      existing.timeHHMM = timeHHMM;
+      existing.status = 'scheduled';
+      userSchedules.set(chatId, existing);
+      saveSchedules();
+      bot.sendMessage(chatId, `✅ <b>Schedule Time Updated!</b>\n\n⏰ <b>Time:</b> ${scheduledDate.toLocaleTimeString()}`, { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) });
+      topicInput.delete(chatId);
+      return;
+    }
+
+    input.step = 'schedule_repeat_choice';
+    bot.sendMessage(
+      chatId,
+      `⏰ <b>Time Set:</b> <code>${timeHHMM}</code>\n\nHow should this schedule run?`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '1️⃣ One-Time Only', callback_data: 'sched_mode_once' }],
+            [{ text: '🔁 Daily Repeat (Same Topic)', callback_data: 'sched_mode_daily' }],
+            [{ text: '📋 Daily Topic Queue (Enter List)', callback_data: 'sched_mode_queue' }],
+            [{ text: '🏋️ Daily Auto-Weakest Subject', callback_data: 'sched_mode_weakest' }]
+          ]
+        }
+      }
+    );
+    return;
+  }
+
+  // Step 6: Topic Queue Input for Recurring Schedule
+  if (input.step === 'schedule_queue_input') {
+    const queue = msg.text.split(/[,\n]+/).map(t => t.trim()).filter(Boolean);
+    if (queue.length === 0) {
+      return bot.sendMessage(chatId, '❌ Please send at least 1 topic separated by commas (e.g., <code>Percentage, Profit &amp; Loss, Polity</code>):', { parse_mode: 'HTML' });
+    }
     userSchedules.set(chatId, {
       exam: input.exam,
       subject: input.subject,
-      topic: input.topic,
+      topic: queue[0],
+      queue,
+      queueIndex: 0,
+      repeatDaily: true,
+      autoWeakest: false,
+      timeHHMM: input.timeHHMM,
       count: input.count,
       medium: input.medium || getUserMedium(chatId),
-      scheduledFor: scheduledDate,
+      scheduledFor: input.scheduledDate,
       status: 'scheduled'
     });
-
     saveSchedules();
-
-    bot.sendMessage(chatId, `✅ <b>Test Scheduled!</b>\n\n⏰ <b>Time:</b> ${scheduledDate.toLocaleTimeString()}\n📂 <b>Topic:</b> ${input.topic} (${input.count} questions)`, { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) });
+    bot.sendMessage(
+      chatId,
+      `✅ <b>Recurring Topic Queue Scheduled!</b>\n\n⏰ <b>Daily Time:</b> ${input.timeHHMM}\n📋 <b>Queue (${queue.length} topics):</b> ${escapeHTML(queue.join(' → '))}\n🔢 <b>Count:</b> ${input.count} Qs/day`,
+      { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
+    );
     topicInput.delete(chatId);
     return;
   }
@@ -5329,6 +6019,14 @@ bot.on('callback_query', async (query) => {
       const timeTakenSec = quiz.questionStartTime ? Math.round((Date.now() - quiz.questionStartTime) / 1000) : 0;
       quiz.totalTime = (quiz.totalTime || 0) + timeTakenSec;
       quiz.questionStartTime = null;
+      if (quiz.isSpeedrun) {
+        clearSpeedrunTimer(chatId);
+        quiz.speedStats = quiz.speedStats || { fast: 0, onTime: 0, slowOrTimedOut: 0 };
+        const limit = quiz.speedLimitSec || 30;
+        if (timeTakenSec <= Math.round(limit * 0.6)) quiz.speedStats.fast++;
+        else if (timeTakenSec <= limit) quiz.speedStats.onTime++;
+        else quiz.speedStats.slowOrTimedOut++;
+      }
 
       if (isCorrect) {
         quiz.score++;
@@ -5404,8 +6102,10 @@ bot.on('callback_query', async (query) => {
       if (data === 'next_question' && quiz.current < quiz.questions.length) {
         quiz.questionStartTime = Date.now();
         const nextQ = quiz.questions[quiz.current];
+        sendQuestionVisualIfAny(chatId, nextQ);
+        const srExtra = quiz.isSpeedrun ? `\n⚡ <b>Speed Limit:</b> <code>${quiz.speedLimitSec || 30}s</code>` : '';
         bot.editMessageText(
-          formatQuestion(nextQ, quiz.current + 1, quiz.questions.length),
+          formatQuestion(nextQ, quiz.current + 1, quiz.questions.length) + srExtra,
           {
             chat_id: chatId,
             message_id: query.message.message_id,
@@ -5413,7 +6113,9 @@ bot.on('callback_query', async (query) => {
             reply_markup: getAnswerKeyboard()
           }
         );
+        if (quiz.isSpeedrun) scheduleSpeedrunTimeout(chatId, quiz.current);
       } else {
+        if (quiz.isSpeedrun) clearSpeedrunTimer(chatId);
         // Quiz finished — Save Stats
         recordQuizStats(chatId, quiz.exam, quiz.subject, quiz.score, quiz.questions.length);
         // Note: Notion was already saved immediately after generation — no need to re-save here
@@ -5424,13 +6126,17 @@ bot.on('callback_query', async (query) => {
         const avgTime = quiz.questions.length > 0 ? Math.round((quiz.totalTime || 0) / quiz.questions.length) : 0;
         const speedRating = avgTime <= 45 ? '⚡ Excellent Speed' : avgTime <= 60 ? '🏃 Good Speed' : '🐢 Needs to be Faster';
 
+        const speedrunLine = quiz.isSpeedrun && quiz.speedStats
+          ? `\n⚡ <b>Speedrun Drill (${quiz.speedLimitSec}s/Q):</b> Fast ${quiz.speedStats.fast} | On-Time ${quiz.speedStats.onTime} | Slow/Timeout ${quiz.speedStats.slowOrTimedOut}\n`
+          : '';
+
         const summary = `
 ✅ <b>Test Complete!</b>
 
 🏆 <b>Score:</b> ${quiz.score}/${quiz.questions.length}
 📊 <b>Accuracy:</b> ${pct}%
 ❌ <b>Wrong:</b> ${wrongCount}
-⏱️ <b>Avg Speed:</b> ${avgTime}s / question (${speedRating})
+⏱️ <b>Avg Speed:</b> ${avgTime}s / question (${speedRating})${speedrunLine}
 
 📂 <b>Topic:</b> ${quiz.topic}
 📚 <b>Subject:</b> ${quiz.subject}
@@ -5890,6 +6596,10 @@ Keep it strictly under 250 words, encouraging and clear!`;
       }
 
       const scheduled = new Date(schedule.scheduledFor);
+      const repeatLabel = schedule.repeatDaily
+        ? (schedule.autoWeakest ? '🔁 Daily (Auto-Weakest Subject)' : (Array.isArray(schedule.queue) && schedule.queue.length > 0 ? `📋 Daily Queue (${schedule.queueIndex + 1}/${schedule.queue.length})` : '🔁 Daily Repeat'))
+        : '1️⃣ One-Time';
+
       const text = `
 📅 <b>Your Current Schedule</b>
 
@@ -5897,6 +6607,7 @@ Keep it strictly under 250 words, encouraging and clear!`;
 📚 <b>Subject:</b> ${escapeHTML(schedule.subject)}
 🏛️ <b>Exam:</b> ${escapeHTML(schedule.exam)}
 🔢 <b>Questions:</b> ${schedule.count || 10}
+🔄 <b>Mode:</b> ${repeatLabel}
 
 ⏰ <b>Scheduled for:</b>
 ${scheduled.toLocaleDateString()} at ${scheduled.toLocaleTimeString()}
@@ -5956,6 +6667,7 @@ Status: <b>${schedule.status.toUpperCase()}</b>
       topicInput.set(chatId, {
         step: 5,
         mode: 'schedule',
+        isTimeOnlyEdit: true,
         exam: schedule.exam,
         subject: schedule.subject,
         topic: schedule.topic,
@@ -6745,6 +7457,386 @@ Status: <b>${schedule.status.toUpperCase()}</b>
       return;
     }
 
+    if (data === 'toggle_pdf_omr') {
+      const current = getPdfPref(chatId);
+      const updated = { ...current, includeOmr: !current.includeOmr };
+      userPdfPrefs.set(chatId, updated);
+      savePdfPrefs();
+      showPdfExportMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id, `Printable OMR Sheet: ${updated.includeOmr ? 'ON' : 'OFF'}`);
+      return;
+    }
+
+    if (data === 'toggle_pdf_formula') {
+      const current = getPdfPref(chatId);
+      const updated = { ...current, includeFormulaSheet: !current.includeFormulaSheet };
+      userPdfPrefs.set(chatId, updated);
+      savePdfPrefs();
+      showPdfExportMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id, `Auto Quants Formula Sheet: ${updated.includeFormulaSheet ? 'ON' : 'OFF'}`);
+      return;
+    }
+
+    // ==================== 10 NEW FEATURE CALLBACKS ====================
+
+    // 1. Quants Formula Cheat Sheets
+    if (data === 'formula_menu') {
+      showFormulaMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith('formula_pdf_')) {
+      const key = data.replace('formula_pdf_', '');
+      const topicMap = { master: '', percentage: 'percentage', profit: 'profit', work_speed: 'speed', mensuration: 'mensuration', algebra: 'algebra' };
+      bot.answerCallbackQuery(query.id, 'Generating Formula Sheet PDF...');
+      sendFormulaSheetPdfToChat(chatId, topicMap[key] || '', 'ExamVault').catch(err => {
+        bot.sendMessage(chatId, `❌ Formula PDF error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+      });
+      return;
+    }
+
+    // 2. Multi-Set Workbook PDF
+    if (data === 'workbook_menu') {
+      showWorkbookMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith('wb_toggle_')) {
+      const id = data.replace('wb_toggle_', '');
+      let sel = workbookSelections.get(chatId);
+      if (!sel) { sel = new Set(); workbookSelections.set(chatId, sel); }
+      if (sel.has(id)) sel.delete(id);
+      else sel.add(id);
+      showWorkbookMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data === 'wb_export_exam' || data === 'wb_export_study') {
+      const wbMode = data === 'wb_export_exam' ? 'exam' : 'study';
+      const history = getUserQuestionHistory(chatId);
+      const sel = workbookSelections.get(chatId) || new Set();
+      const sets = history.filter(h => sel.has(h.id));
+      if (sets.length === 0) {
+        bot.answerCallbackQuery(query.id, 'Select at least 1 set first!', { show_alert: true });
+        return;
+      }
+      bot.answerCallbackQuery(query.id, 'Compiling Multi-Set Workbook PDF...');
+      (async () => {
+        const wait = await bot.sendMessage(chatId, `📚 <b>Compiling ${sets.length}-Set Workbook PDF...</b>`, { parse_mode: 'HTML' });
+        let res = null;
+        try {
+          res = await generateWorkbookPDF({ title: `ExamVault ${sets.length}-Topic Workbook`, sets, mode: wbMode, includeOmr: wbMode === 'exam' });
+          await bot.sendDocument(chatId, fs.createReadStream(res.pdfPath), {
+            caption: `📚 <b>ExamVault Revision Workbook (${sets.length} Sets)</b>`,
+            parse_mode: 'HTML'
+          }, { filename: res.fileName, contentType: 'application/pdf' });
+        } finally {
+          if (res) res.cleanup();
+          bot.deleteMessage(chatId, wait.message_id).catch(() => { });
+        }
+      })().catch(err => bot.sendMessage(chatId, `❌ Workbook error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' }));
+      return;
+    }
+
+    // 3. Recurring Schedule Mode Selection
+    if (data.startsWith('sched_mode_')) {
+      const mode = data.replace('sched_mode_', '');
+      const input = topicInput.get(chatId);
+      if (!input || !input.scheduledDate) {
+        bot.answerCallbackQuery(query.id, 'Schedule session expired.');
+        return;
+      }
+      if (mode === 'queue') {
+        input.step = 'schedule_queue_input';
+        bot.editMessageText(
+          `📋 <b>Daily Topic Queue</b>\n\nSend your ordered list of topics separated by commas (one topic runs each day at <code>${input.timeHHMM}</code>):\n<i>Example: Percentage, Profit &amp; Loss, Polity Articles, Syllogism</i>`,
+          { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML' }
+        );
+        bot.answerCallbackQuery(query.id);
+        return;
+      }
+
+      const repeatDaily = mode === 'daily' || mode === 'weakest';
+      const autoWeakest = mode === 'weakest';
+      userSchedules.set(chatId, {
+        exam: input.exam,
+        subject: input.subject,
+        topic: input.topic,
+        repeatDaily,
+        autoWeakest,
+        timeHHMM: input.timeHHMM,
+        count: input.count,
+        medium: input.medium || getUserMedium(chatId),
+        scheduledFor: input.scheduledDate,
+        status: 'scheduled'
+      });
+      saveSchedules();
+      topicInput.delete(chatId);
+
+      const modeDesc = autoWeakest ? 'Daily Auto-Weakest Subject' : (repeatDaily ? 'Daily Repeat' : 'One-Time');
+      bot.editMessageText(
+        `✅ <b>Test Scheduled (${modeDesc})!</b>\n\n⏰ <b>Time:</b> ${input.timeHHMM}\n📂 <b>Topic:</b> ${escapeHTML(input.topic)} (${input.count} questions)`,
+        { chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
+      );
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    // 5. Speedrun Drill Callbacks
+    if (data === 'speedrun_menu') {
+      bot.editMessageText(
+        `⚡ <b>Rapid-Fire Speed Drill</b>\n━━━━━━━━━━━━━━━━━━━━\nChoose your time limit per question:`,
+        {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '🔥 20s / Q (Pro)', callback_data: 'sr_time_20' },
+                { text: '⚡ 30s / Q (Standard)', callback_data: 'sr_time_30' },
+                { text: '🏃 45s / Q (Moderate)', callback_data: 'sr_time_45' }
+              ],
+              [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
+            ]
+          }
+        }
+      );
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith('sr_time_')) {
+      const sec = parseInt(data.replace('sr_time_', ''), 10) || 30;
+      bot.editMessageText(`⚡ <b>Speedrun (${sec}s/Q)</b> — Pick an Exam:`, {
+        chat_id: chatId,
+        message_id: query.message.message_id,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🎖️ SSC', callback_data: `sr_exam_SSC_${sec}` }, { text: '🚂 RRB', callback_data: `sr_exam_RRB_${sec}` }],
+            [{ text: '🏛️ TNPSC', callback_data: `sr_exam_TNPSC_${sec}` }, { text: '🏦 Bank', callback_data: `sr_exam_Bank_${sec}` }],
+            [{ text: '⚙️ JE', callback_data: `sr_exam_JE_${sec}` }],
+            [{ text: '🔙 Back', callback_data: 'speedrun_menu' }]
+          ]
+        }
+      });
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith('sr_exam_')) {
+      const parts = data.replace('sr_exam_', '').split('_');
+      const exam = parts[0];
+      const sec = parseInt(parts[1], 10) || 30;
+      const med = exam === 'TNPSC' ? getUserMedium(chatId) : 'English';
+      const subjects = (exam === 'TNPSC' && med === 'Tamil') ? TNPSC_SUBJECTS_TAMIL : (EXAM_SUBJECTS[exam] || ['Quants']);
+      const subject = subjects[Math.floor(Math.random() * Math.min(3, subjects.length))];
+
+      bot.editMessageText(`⚡ <b>Starting ${sec}s/Q Speedrun (${exam} — ${escapeHTML(subject)})...</b>`, {
+        chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML'
+      });
+      bot.answerCallbackQuery(query.id);
+
+      const result = await generateQuestionsWithAnimation(chatId, `${subject} Speed Drill`, exam, subject, 10, null, med);
+      if (!result) return;
+      const { questions, modelUsed } = result;
+      activeQuizzes.set(chatId, {
+        questions,
+        current: 0,
+        score: 0,
+        topic: `${subject} Speed Drill`,
+        subject,
+        exam,
+        modelUsed,
+        wrongAnswers: [],
+        questionStartTime: Date.now(),
+        totalTime: 0,
+        isSpeedrun: true,
+        speedLimitSec: sec,
+        speedStats: { fast: 0, onTime: 0, slowOrTimedOut: 0 }
+      });
+      sendQuestionVisualIfAny(chatId, questions[0]);
+      bot.sendMessage(
+        chatId,
+        formatQuestion(questions[0], 1, questions.length) + `\n⚡ <b>Speed Limit:</b> <code>${sec}s</code>`,
+        { parse_mode: 'HTML', reply_markup: getAnswerKeyboard() }
+      );
+      scheduleSpeedrunTimeout(chatId, 0);
+      return;
+    }
+
+    // 6. Current Affairs Digest & Monthly PDF
+    if (data === 'ca_digest_quiz_today') {
+      const digest = getCaDigestForDate(getDateKey());
+      if (!digest || !digest.questions || digest.questions.length === 0) {
+        bot.answerCallbackQuery(query.id, 'No digest quiz found for today.', { show_alert: true });
+        return;
+      }
+      activeQuizzes.set(chatId, {
+        questions: digest.questions,
+        current: 0,
+        score: 0,
+        topic: `CA Digest ${digest.date}`,
+        subject: 'Current Affairs',
+        exam: 'SSC',
+        modelUsed: digest.modelUsed || 'CA Digest',
+        wrongAnswers: [],
+        questionStartTime: Date.now(),
+        totalTime: 0
+      });
+      bot.sendMessage(chatId, formatQuestion(digest.questions[0], 1, digest.questions.length), { parse_mode: 'HTML', reply_markup: getAnswerKeyboard() });
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data === 'monthly_ca_pdf') {
+      bot.answerCallbackQuery(query.id, 'Preparing Monthly CA PDF...');
+      (async () => {
+        const monthKey = getMonthKey();
+        let digests = getMonthlyCaDigests(monthKey);
+        if (digests.length === 0) {
+          await generateDailyCaDigestPayload(getDateKey());
+          digests = getMonthlyCaDigests(monthKey);
+        }
+        if (digests.length === 0) return bot.sendMessage(chatId, '⚠️ No Current Affairs digests available.');
+        const wait = await bot.sendMessage(chatId, `📄 <b>Compiling ${monthKey} Current Affairs PDF...</b>`, { parse_mode: 'HTML' });
+        let res = null;
+        try {
+          res = await generateCurrentAffairsMonthlyPDF({ monthLabel: monthKey, digests });
+          await bot.sendDocument(chatId, fs.createReadStream(res.pdfPath), {
+            caption: `📰 <b>Monthly Current Affairs Compilation (${monthKey})</b>`,
+            parse_mode: 'HTML'
+          }, { filename: res.fileName, contentType: 'application/pdf' });
+        } finally {
+          if (res) res.cleanup();
+          bot.deleteMessage(chatId, wait.message_id).catch(() => { });
+        }
+      })().catch(err => bot.sendMessage(chatId, `❌ Monthly CA PDF error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' }));
+      return;
+    }
+
+    if (data === 'toggle_ca_sub') {
+      const subscribed = toggleUserCaSubscription(chatId);
+      bot.answerCallbackQuery(query.id, `7:30 AM Current Affairs Digest: ${subscribed ? 'ON' : 'OFF'}`);
+      bot.editMessageReplyMarkup(getSettingsKeyboard(chatId), { chat_id: chatId, message_id: query.message.message_id }).catch(() => { });
+      return;
+    }
+
+    // 7. CBT WebApp Launcher
+    if (data === 'cbt_menu') {
+      const cached = lastGeneratedSets.get(chatId);
+      if (!cached || !cached.questions || cached.questions.length === 0) {
+        bot.answerCallbackQuery(query.id, 'Generate any test or mock first to launch CBT mode!', { show_alert: true });
+        return;
+      }
+      const { session, url } = createCbtFromPayload(chatId, cached);
+      bot.editMessageText(
+        `🖥️ <b>Real CBT Exam Simulator (TCS iON / IBPS Style)</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+        `📝 <b>Test:</b> ${escapeHTML(cached.title)}\n` +
+        `🔢 <b>Questions:</b> ${cached.questions.length} MCQs\n` +
+        `✨ Includes Question Palette, Mark for Review, Section Tabs &amp; Built-in Calculator.\n\n` +
+        `🔗 <b>URL:</b> <code>${escapeHTML(url)}</code>`,
+        {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [getCbtButtonForSession(session.sid, '🚀 Launch CBT Simulator')],
+              [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
+            ]
+          }
+        }
+      );
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    // 8. Zero-Repeat Guard Menu
+    if (data === 'zero_repeat_menu') {
+      const cnt = getSeenCount(chatId);
+      bot.editMessageText(
+        `🛡️ <b>Zero-Repeat Question Guard</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+        `ExamVault automatically tracks every question you have already seen so repeated runs on the same topic deliver fresh questions.\n\n` +
+        `📊 <b>Tracked Unique Questions:</b> <code>${cnt}</code>`,
+        {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🧹 Reset Seen History', callback_data: 'clear_seen_history' }],
+              [{ text: '🔙 Back to Settings', callback_data: 'settings' }]
+            ]
+          }
+        }
+      );
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data === 'clear_seen_history') {
+      clearSeenQuestions(chatId);
+      bot.answerCallbackQuery(query.id, 'Seen question history cleared!', { show_alert: true });
+      bot.editMessageText('✅ <b>Zero-Repeat history cleared.</b>', {
+        chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML',
+        reply_markup: getSettingsKeyboard(chatId)
+      }).catch(() => { });
+      return;
+    }
+
+    // 9. Daily Vocab & Thirukkural Booster
+    if (data === 'vocab_menu') {
+      bot.editMessageText(
+        `📖 <b>Daily Exam Vocab &amp; Thirukkural Booster</b>\n━━━━━━━━━━━━━━━━━━━━\nChoose your daily study booster (includes 6 study cards, 5-Q mini drill, and a printable 1-page PDF):`,
+        {
+          chat_id: chatId,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '📚 English Exam Vocab & Idioms (SSC/Bank)', callback_data: 'run_vocab_english' }],
+              [{ text: '🏛️ திருக்குறள் & பொதுத் தமிழ் (TNPSC)', callback_data: 'run_vocab_tamil' }],
+              [{ text: '🔙 Main Menu', callback_data: 'main_menu' }]
+            ]
+          }
+        }
+      );
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data === 'run_vocab_english' || data === 'run_vocab_tamil') {
+      const m = data === 'run_vocab_tamil' ? 'tamil' : 'english';
+      bot.editMessageText(`📖 <b>Generating ${m === 'tamil' ? 'திருக்குறள் & தமிழ்' : 'English Vocabulary'} Booster...</b>`, {
+        chat_id: chatId, message_id: query.message.message_id, parse_mode: 'HTML'
+      });
+      bot.answerCallbackQuery(query.id);
+      generateVocabOrKuralBooster(chatId, m).catch(err => {
+        bot.sendMessage(chatId, `❌ Booster error: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+      });
+      return;
+    }
+
+    // 10. Preferred AI Engine & Latency Monitor
+    if (data === 'ai_engine_menu') {
+      showAiEngineMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id);
+      return;
+    }
+
+    if (data.startsWith('set_ai_engine_')) {
+      const chosen = data.replace('set_ai_engine_', '');
+      setUserPreferredEngine(chatId, chosen);
+      showAiEngineMenu(chatId, query.message.message_id);
+      bot.answerCallbackQuery(query.id, `Preferred AI Engine set to: ${chosen.toUpperCase()}`);
+      return;
+    }
+
     // End of callback_query
     bot.answerCallbackQuery(query.id);
   } catch (globalError) {
@@ -6772,25 +7864,59 @@ cron.schedule('* * * * *', async () => {
       saveSchedules(); // Update status in file
 
       // Generate questions with animated luminance UI
+      let runTopic = schedule.topic;
+      let runSubject = schedule.subject;
+      let runExam = schedule.exam;
+
+      if (schedule.autoWeakest) {
+        const s = userStats.get(chatId);
+        let minAcc = 101;
+        if (s && s.byExam) {
+          for (const [ex, ed] of Object.entries(s.byExam)) {
+            for (const [sub, d] of Object.entries(ed.bySubject || {})) {
+              const acc = d.total > 0 ? Math.round((d.correct / d.total) * 100) : 0;
+              if (acc < minAcc) { minAcc = acc; runExam = ex; runSubject = sub; runTopic = sub; }
+            }
+          }
+        }
+      } else if (Array.isArray(schedule.queue) && schedule.queue.length > 0) {
+        const qIdx = (schedule.queueIndex || 0) % schedule.queue.length;
+        runTopic = schedule.queue[qIdx];
+      }
+
       const result = await generateQuestionsWithAnimation(
         chatId,
-        schedule.topic,
-        schedule.exam,
-        schedule.subject,
+        runTopic,
+        runExam,
+        runSubject,
         schedule.count || 10,
         null,
         schedule.medium || getUserMedium(chatId)
       );
 
       if (!result || !result.questions || result.questions.length === 0) {
-        // schedule was reassigned or failed
         schedule.status = 'scheduled'; // Allow retry
         saveSchedules();
         continue;
       }
 
       const { questions, modelUsed } = result;
-      schedule.status = 'completed';
+      if (schedule.repeatDaily) {
+        const nextDate = new Date(scheduledTime);
+        nextDate.setDate(nextDate.getDate() + 1);
+        if (schedule.timeHHMM) {
+          const [hh, mm] = schedule.timeHHMM.split(':').map(n => parseInt(n, 10));
+          if (!isNaN(hh)) nextDate.setHours(hh, mm || 0, 0, 0);
+        }
+        if (Array.isArray(schedule.queue) && schedule.queue.length > 0) {
+          schedule.queueIndex = ((schedule.queueIndex || 0) + 1) % schedule.queue.length;
+          schedule.topic = schedule.queue[schedule.queueIndex];
+        }
+        schedule.scheduledFor = nextDate;
+        schedule.status = 'scheduled';
+      } else {
+        schedule.status = 'completed';
+      }
       saveSchedules();
 
       // Notion was already saved inside generateQuestionsWithAnimation
@@ -6798,10 +7924,13 @@ cron.schedule('* * * * *', async () => {
         questions,
         current: 0,
         score: 0,
-        topic: schedule.topic,
-        subject: schedule.subject,
-        exam: schedule.exam,
-        modelUsed
+        topic: runTopic,
+        subject: runSubject,
+        exam: runExam,
+        modelUsed,
+        wrongAnswers: [],
+        questionStartTime: Date.now(),
+        totalTime: 0
       });
 
       const firstQ = questions[0];
@@ -6863,6 +7992,35 @@ Consistent practice is the key to success. Take a moment to set your topic for t
 });
 
 /**
+ * 🌅 DAILY MORNING CURRENT AFFAIRS DIGEST CRON (7:30 AM)
+ */
+cron.schedule('30 7 * * *', async () => {
+  console.log('🌅 Running 7:30 AM Morning Current Affairs Digest cron...');
+  try {
+    const digest = await generateDailyCaDigestPayload(getDateKey());
+    if (!digest) return;
+    const text = `🌅 <b>Good Morning! Daily Current Affairs Digest (${digest.date})</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+      digest.bullets.map((b, i) => `${i + 1}. ${escapeHTML(b)}`).join('\n\n') +
+      `\n\n<i>Tap below to attempt today's 5 MCQs or download the Monthly PDF!</i>`;
+
+    for (const chatId of allUsers) {
+      if (!isUserSubscribedToCa(chatId)) continue;
+      bot.sendMessage(chatId, text, {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '🎯 Practice Today\'s 5 CA MCQs', callback_data: 'ca_digest_quiz_today' }],
+            [{ text: '📄 Download Monthly CA PDF', callback_data: 'monthly_ca_pdf' }]
+          ]
+        }
+      }).catch(err => console.error(`Morning CA push failed for ${chatId}:`, err.message));
+    }
+  } catch (err) {
+    console.error('Morning CA cron failed:', err.message);
+  }
+});
+
+/**
  * 📌 LIVE TOKEN DASHBOARD CRON (Every 30 mins)
  * Automatically refresh live model quota & status for all active users.
  */
@@ -6893,13 +8051,30 @@ console.log('⏰ Monitoring for scheduled tests...');
 // HTTP Health & Web Dashboard Server (Feature 75)
 const PORT = process.env.PORT || 10000;
 http.createServer(async (req, res) => {
+  const cbtHandled = handleCbtHttpRequest(req, res, {
+    onSubmit: async (session, result) => {
+      recordQuizStats(session.chatId, session.exam, session.subject || 'CBT Simulator', result.correct, result.totalQuestions);
+      const summary =
+        `🖥️ <b>CBT Exam Submitted — ${escapeHTML(result.title)}</b>\n━━━━━━━━━━━━━━━━━━━━\n` +
+        `🏆 <b>Net Score:</b> <code>${result.netMarks} / ${result.maxMarks} Marks</code>\n` +
+        `🎯 <b>Accuracy:</b> <b>${result.accuracy}%</b> (🟢 ${result.correct} | 🔴 ${result.wrong} | ⚪ ${result.skipped})\n` +
+        `⏱️ <b>Time Taken:</b> <code>${Math.floor(result.timeTakenSec / 60)}m ${result.timeTakenSec % 60}s</code>`;
+      bot.sendMessage(session.chatId, summary, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: '📄 Export Paper to PDF', callback_data: 'pdf_export_menu' }], [{ text: '🏠 Main Menu', callback_data: 'main_menu' }]] }
+      }).catch(() => { });
+    }
+  });
+  if (cbtHandled) return;
+
   if (req.url === '/api/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     const liveStatus = await getLiveTokenStatus();
     return res.end(JSON.stringify({
       users: allUsers.size,
       stats: globalTokenStats,
-      status: liveStatus
+      status: liveStatus,
+      providerMetrics: getAllProviderMetrics()
     }));
   }
 
