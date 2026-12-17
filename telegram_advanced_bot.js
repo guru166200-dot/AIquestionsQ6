@@ -51,6 +51,84 @@ const {
 } = require('./features_store');
 const { renderVisualToPng, getQuantsFormulaSheet } = require('./svg_visuals');
 const { createCbtSession, handleCbtHttpRequest } = require('./cbt_webapp');
+const { getOpenRouterFreeModels } = require('./openrouter_free');
+
+/**
+ * Call OpenRouter using currently available free models (dynamic discovery + failover).
+ */
+async function callOpenRouterFreeChat({
+  apiKey,
+  messages,
+  jsonMode = false,
+  parseJson = false,
+  maxTokens = null,
+  timeout = 35000,
+  maxModels = 6,
+  trackLatency = false
+}) {
+  const models = (await getOpenRouterFreeModels({ jsonOnly: jsonMode })).slice(0, maxModels);
+  let lastErr = '';
+  let quotaHit = false;
+  let authError = false;
+
+  for (const model of models) {
+    const t0 = Date.now();
+    try {
+      const payload = { model, messages };
+      if (jsonMode) payload.response_format = { type: 'json_object' };
+      if (maxTokens !== null) payload.max_tokens = maxTokens;
+
+      const resp = await axios.post(
+        'https://openrouter.ai/api/v1/chat/completions',
+        payload,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`,
+            'HTTP-Referer': 'https://examvault.app',
+            'X-Title': 'ExamVault Bot'
+          },
+          timeout
+        }
+      );
+
+      const content = resp.data?.choices?.[0]?.message?.content;
+      const usage = resp.data?.usage || {};
+      if (content) {
+        if (parseJson) {
+          const parsed = safeParseJSON(content);
+          if (parsed) {
+            if (trackLatency) recordProviderLatency('openrouter', true, Date.now() - t0);
+            return { ok: true, model, text: content, parsed, usage };
+          }
+          if (trackLatency) recordProviderLatency('openrouter', false, Date.now() - t0, `${model}: empty JSON`);
+          lastErr = `${model}: empty JSON`;
+          continue;
+        }
+        if (trackLatency) recordProviderLatency('openrouter', true, Date.now() - t0);
+        return { ok: true, model, text: content, parsed: null, usage };
+      }
+      if (trackLatency) recordProviderLatency('openrouter', false, Date.now() - t0, `${model}: empty choice`);
+      lastErr = `${model}: empty choice`;
+    } catch (error) {
+      const errMsg = error.response?.data?.error?.message || error.message || 'Unknown error';
+      if (trackLatency) recordProviderLatency('openrouter', false, Date.now() - t0, errMsg);
+      console.warn(`⚠️ OpenRouter model ${model} failed: ${errMsg}`);
+      lastErr = errMsg;
+
+      const status = error.response?.status;
+      if (status === 401 || /invalid api key|user not found/i.test(errMsg)) {
+        authError = true;
+        break;
+      }
+      if (status === 429 || /rate-limited|quota/i.test(errMsg)) {
+        quotaHit = true;
+      }
+    }
+  }
+
+  return { ok: false, authError, quotaHit, error: lastErr || 'No free OpenRouter models responded' };
+}
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 let NOTION_KEY = process.env.NOTION_API_KEY;
@@ -331,26 +409,19 @@ async function getLiveTokenStatus(forceRefresh = false) {
   if (!openrouterKey) {
     status.openrouter = { ok: false, details: '❌ Key Missing' };
   } else {
-    try {
-      const res = await axios.post(
-        'https://openrouter.ai/api/v1/chat/completions',
-        { model: 'google/gemma-2-9b-it:free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 2 },
-        {
-          headers: {
-            'Authorization': `Bearer ${openrouterKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://examvault.app',
-            'X-Title': 'ExamVault Bot'
-          },
-          timeout: 5000
-        }
-      );
-      if (res.data.choices) {
-        status.openrouter = { ok: true, details: '🟢 ACTIVE (Free Models)' };
-      }
-    } catch (e) {
-      const err = e.response?.data?.error?.message || e.message;
-      status.openrouter = { ok: false, details: (err.includes('rate-limited') || err.includes('quota') || e.response?.status === 429) ? '⚠️ Rate Limited' : '❌ Key Error' };
+    const res = await callOpenRouterFreeChat({
+      apiKey: openrouterKey,
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 2,
+      timeout: 6000,
+      maxModels: 3
+    });
+    if (res.ok) {
+      status.openrouter = { ok: true, details: `🟢 ACTIVE (${res.model})` };
+    } else if (res.quotaHit) {
+      status.openrouter = { ok: false, details: '⚠️ Rate Limited' };
+    } else {
+      status.openrouter = { ok: false, details: '❌ Key Error' };
     }
   }
 
@@ -2538,28 +2609,17 @@ async function generatePyqYearQuestions(examCatalogKey, year, section, subject, 
     // Fallback: OpenRouter
     const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
     if (!batchResult && openrouterKey) {
-      for (const model of ['google/gemma-2-9b-it:free', 'qwen/qwen-2.5-72b-instruct:free', 'meta-llama/llama-3.1-8b-instruct:free']) {
-        try {
-          const resp = await axios.post('https://openrouter.ai/api/v1/chat/completions', {
-            model, response_format: { type: 'json_object' },
-            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }]
-          }, {
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${openrouterKey}`,
-              'HTTP-Referer': 'https://examvault.app',
-              'X-Title': 'ExamVault Bot'
-            },
-            timeout: 35000
-          });
-          const parsed = safeParseJSON(resp.data.choices[0]?.message?.content);
-          if (parsed && parsed.questions && parsed.questions.length > 0) {
-            batchResult = { questions: parsed.questions, modelUsed: `OpenRouter (${model})` };
-            const usage = resp.data.usage || {};
-            recordTokenUsage(`OpenRouter (${model})`, { promptTokens: usage.prompt_tokens || 0, completionTokens: usage.completion_tokens || 0, totalTokens: usage.total_tokens || 0 });
-            break;
-          }
-        } catch (e4) { console.warn(`[PYQ] OpenRouter ${model} failed: ${e4.message}`); }
+      const orRes = await callOpenRouterFreeChat({
+        apiKey: openrouterKey,
+        messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
+        jsonMode: true,
+        parseJson: true,
+        timeout: 35000
+      });
+      if (orRes.ok && orRes.parsed?.questions?.length > 0) {
+        batchResult = { questions: orRes.parsed.questions, modelUsed: `OpenRouter (${orRes.model})` };
+        const usage = orRes.usage || {};
+        recordTokenUsage(`OpenRouter (${orRes.model})`, { promptTokens: usage.prompt_tokens || 0, completionTokens: usage.completion_tokens || 0, totalTokens: usage.total_tokens || 0 });
       }
     }
 
@@ -3141,28 +3201,17 @@ async function generateMockSectionQuestions(exam, section, subject, count, patte
     // Fallback: OpenRouter
     const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
     if (!batchResult && openrouterKey) {
-      for (const model of ['google/gemma-2-9b-it:free', 'qwen/qwen-2.5-72b-instruct:free', 'meta-llama/llama-3.1-8b-instruct:free']) {
-        try {
-          const resp = await axios.post('https://openrouter.ai/api/v1/chat/completions', {
-            model, response_format: { type: 'json_object' },
-            messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }]
-          }, {
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${openrouterKey}`,
-              'HTTP-Referer': 'https://examvault.app',
-              'X-Title': 'ExamVault Bot'
-            },
-            timeout: 35000
-          });
-          const parsed = safeParseJSON(resp.data.choices[0]?.message?.content);
-          if (parsed && parsed.questions && parsed.questions.length > 0) {
-            batchResult = { questions: parsed.questions, modelUsed: `OpenRouter (${model})` };
-            const usage = resp.data.usage || {};
-            recordTokenUsage(`OpenRouter (${model})`, { promptTokens: usage.prompt_tokens || 0, completionTokens: usage.completion_tokens || 0, totalTokens: usage.total_tokens || 0 });
-            break;
-          }
-        } catch (e4) { }
+      const orRes = await callOpenRouterFreeChat({
+        apiKey: openrouterKey,
+        messages: [{ role: 'system', content: sysPrompt }, { role: 'user', content: userPrompt }],
+        jsonMode: true,
+        parseJson: true,
+        timeout: 35000
+      });
+      if (orRes.ok && orRes.parsed?.questions?.length > 0) {
+        batchResult = { questions: orRes.parsed.questions, modelUsed: `OpenRouter (${orRes.model})` };
+        const usage = orRes.usage || {};
+        recordTokenUsage(`OpenRouter (${orRes.model})`, { promptTokens: usage.prompt_tokens || 0, completionTokens: usage.completion_tokens || 0, totalTokens: usage.total_tokens || 0 });
       }
     }
 
@@ -3518,68 +3567,35 @@ async function generateQuestionsWithGroq(topic, exam, subject, count = 10, paste
 }
 
 /**
- * Generate questions using OpenRouter API (with latency tracking)
+ * Generate questions using OpenRouter API (with live free-model discovery & latency tracking)
  */
 async function generateQuestionsWithOpenRouter(topic, exam, subject, count = 10, pastedText = null, customSeed = null, medium = 'Tamil', excludeHints = []) {
   const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
   if (!openrouterKey) return null;
   const seed = customSeed || (Date.now().toString(36) + Math.random().toString(36).substring(2, 7));
-  const models = [
-    'google/gemma-2-9b-it:free',
-    'qwen/qwen-2.5-72b-instruct:free',
-    'meta-llama/llama-3.1-8b-instruct:free',
-    'mistralai/mistral-7b-instruct:free',
-    'deepseek/deepseek-r1:free'
-  ];
 
-  for (const model of models) {
-    const t0 = Date.now();
-    try {
-      console.log(`Trying OpenRouter model: ${model}...`);
-      const response = await axios.post(
-        'https://openrouter.ai/api/v1/chat/completions',
-        {
-          model: model,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) },
-            { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
-          ]
-        },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${openrouterKey}`,
-            'HTTP-Referer': 'https://examvault.app',
-            'X-Title': 'ExamVault Bot'
-          },
-          timeout: 35000
-        }
-      );
+  const orRes = await callOpenRouterFreeChat({
+    apiKey: openrouterKey,
+    messages: [
+      { role: 'system', content: getSystemPrompt(exam, subject, topic, count, pastedText, seed, medium, excludeHints) },
+      { role: 'user', content: getUserPrompt(exam, subject, topic, count, pastedText, seed, medium) }
+    ],
+    jsonMode: true,
+    parseJson: true,
+    timeout: 35000,
+    trackLatency: true
+  });
 
-      const data = response.data;
-      if (data.choices && data.choices[0] && data.choices[0].message) {
-        const text = data.choices[0].message.content;
-        const parsed = safeParseJSON(text);
-        if (parsed && parsed.questions && parsed.questions.length > 0) {
-          recordProviderLatency('openrouter', true, Date.now() - t0);
-          console.log(`✅ Success with OpenRouter model: ${model}`);
+  if (orRes.ok && orRes.parsed?.questions?.length > 0) {
+    console.log(`✅ Success with OpenRouter model: ${orRes.model}`);
+    const usage = orRes.usage || {};
+    const p = usage.prompt_tokens || 0;
+    const c = usage.completion_tokens || 0;
+    const t = usage.total_tokens || (p + c);
+    const tokenUsage = { promptTokens: p, completionTokens: c, totalTokens: t };
 
-          const usage = data.usage || {};
-          const p = usage.prompt_tokens || 0;
-          const c = usage.completion_tokens || 0;
-          const t = usage.total_tokens || (p + c);
-          const tokenUsage = { promptTokens: p, completionTokens: c, totalTokens: t };
-
-          recordTokenUsage(`OpenRouter (${model})`, tokenUsage);
-          return { questions: parsed.questions, modelUsed: `OpenRouter (${model})`, tokenUsage };
-        }
-      }
-      recordProviderLatency('openrouter', false, Date.now() - t0, `${model}: empty JSON`);
-    } catch (error) {
-      recordProviderLatency('openrouter', false, Date.now() - t0, error.message);
-      console.warn(`⚠️ OpenRouter model ${model} failed: ${error.message}`);
-    }
+    recordTokenUsage(`OpenRouter (${orRes.model})`, tokenUsage);
+    return { questions: orRes.parsed.questions, modelUsed: `OpenRouter (${orRes.model})`, tokenUsage };
   }
 
   return null;
@@ -4233,21 +4249,25 @@ Keep response concise, engaging, and under 300 words.`;
           replyText = groqRes.data.choices[0].message.content;
         } catch (gErr) {
           if (openrouterKey) {
-            const orRes = await axios.post(
-              'https://openrouter.ai/api/v1/chat/completions',
-              { model: 'google/gemma-2-9b-it:free', messages: [{ role: 'user', content: prompt }] },
-              { headers: { 'Authorization': `Bearer ${openrouterKey}`, 'Content-Type': 'application/json', 'HTTP-Referer': 'https://examvault.app', 'X-Title': 'ExamVault Bot' }, timeout: 20000 }
-            );
-            replyText = orRes.data.choices[0].message.content;
+            const orRes = await callOpenRouterFreeChat({
+              apiKey: openrouterKey,
+              messages: [{ role: 'user', content: prompt }],
+              timeout: 20000,
+              maxModels: 4
+            });
+            if (orRes.ok) replyText = orRes.text;
+            else throw gErr;
           } else { throw gErr; }
         }
       } else if (openrouterKey) {
-        const orRes = await axios.post(
-          'https://openrouter.ai/api/v1/chat/completions',
-          { model: 'google/gemma-2-9b-it:free', messages: [{ role: 'user', content: prompt }] },
-          { headers: { 'Authorization': `Bearer ${openrouterKey}`, 'Content-Type': 'application/json', 'HTTP-Referer': 'https://examvault.app', 'X-Title': 'ExamVault Bot' }, timeout: 20000 }
-        );
-        replyText = orRes.data.choices[0].message.content;
+        const orRes = await callOpenRouterFreeChat({
+          apiKey: openrouterKey,
+          messages: [{ role: 'user', content: prompt }],
+          timeout: 20000,
+          maxModels: 4
+        });
+        if (orRes.ok) replyText = orRes.text;
+        else throw new Error(orRes.error || 'OpenRouter free models unavailable.');
       } else {
         throw new Error('All AI models unavailable. Please check API keys.');
       }
@@ -4415,24 +4435,15 @@ Output JSON ONLY with format:
     if (!rawResponse) {
       const openrouterKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
       if (openrouterKey) {
-        try {
-          const resp = await axios.post('https://openrouter.ai/api/v1/chat/completions', {
-            model: 'google/gemma-2-9b-it:free',
-            response_format: { type: 'json_object' },
-            messages: [{ role: 'user', content: prompt }]
-          }, {
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${openrouterKey}`,
-              'HTTP-Referer': 'https://examvault.app',
-              'X-Title': 'ExamVault Bot'
-            },
-            timeout: 30000
-          });
-          rawResponse = resp.data.choices?.[0]?.message?.content;
-        } catch (orErr) {
-          console.warn('[Flashcards] OpenRouter fallback failed:', orErr.message);
-        }
+        const orRes = await callOpenRouterFreeChat({
+          apiKey: openrouterKey,
+          messages: [{ role: 'user', content: prompt }],
+          jsonMode: true,
+          timeout: 30000,
+          maxModels: 4
+        });
+        if (orRes.ok) rawResponse = orRes.text;
+        else console.warn('[Flashcards] OpenRouter fallback failed:', orRes.error);
       }
     }
 
@@ -5724,49 +5735,36 @@ bot.on('message', async (msg) => {
     const tempKey = msg.text.trim();
     bot.sendMessage(chatId, '🔍 <b>Testing OpenRouter API Key...</b>', { parse_mode: 'HTML' });
 
-    try {
-      const res = await axios.post(
-        'https://openrouter.ai/api/v1/chat/completions',
-        { model: 'google/gemma-2-9b-it:free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 2 },
-        {
-          headers: {
-            'Authorization': `Bearer ${tempKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://examvault.app',
-            'X-Title': 'ExamVault Bot'
-          },
-          timeout: 8000
-        }
-      );
+    const testRes = await callOpenRouterFreeChat({
+      apiKey: tempKey,
+      messages: [{ role: 'user', content: 'hi' }],
+      maxTokens: 2,
+      timeout: 8000,
+      maxModels: 4
+    });
 
-      if (res.data && res.data.choices) {
-        OPENROUTER_API_KEY = tempKey;
-        updateEnvFile('OPENROUTER_API_KEY', tempKey);
-        await bot.sendMessage(chatId,
-          `✅ <b>OpenRouter Key Verified & Saved!</b>\n\n🌐 <b>Free Models Active:</b> <code>google/gemma-2-9b-it:free</code>, <code>qwen/qwen-2.5-72b-instruct:free</code>\n🔑 Your key has been saved to .env and is ready to use!`,
-          { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
-        );
-        updatePinnedTokenStatus(chatId, true).catch(() => { });
-      } else {
-        throw new Error('Unexpected response from OpenRouter API.');
-      }
-    } catch (e) {
-      const errMsg = e.response?.data?.error?.message || e.message || 'Unknown Error';
-      const isQuota = errMsg.toLowerCase().includes('rate-limited') || errMsg.toLowerCase().includes('quota') || e.response?.status === 429;
-      if (isQuota) {
-        OPENROUTER_API_KEY = tempKey;
-        updateEnvFile('OPENROUTER_API_KEY', tempKey);
-        await bot.sendMessage(chatId,
-          `⚠️ <b>OpenRouter Key Saved (Rate Limited)</b>\n\nYour key is valid, but free models are temporarily busy upstream. Key is saved!`,
-          { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
-        );
-        updatePinnedTokenStatus(chatId, true).catch(() => { });
-      } else {
-        await bot.sendMessage(chatId,
-          `❌ <b>OpenRouter Key Invalid</b>\n\nReason: ${escapeHTML(errMsg)}\n\n💡 Get a free key at <a href="https://openrouter.ai/keys">openrouter.ai/keys</a>`,
-          { parse_mode: 'HTML' }
-        );
-      }
+    if (testRes.ok) {
+      OPENROUTER_API_KEY = tempKey;
+      updateEnvFile('OPENROUTER_API_KEY', tempKey);
+      const activeList = (await getOpenRouterFreeModels({ jsonOnly: true })).slice(0, 3).map(m => `<code>${escapeHTML(m)}</code>`).join(', ');
+      await bot.sendMessage(chatId,
+        `✅ <b>OpenRouter Key Verified & Saved!</b>\n\n🌐 <b>Active Model:</b> <code>${escapeHTML(testRes.model)}</code>\n📋 <b>Free Pool:</b> ${activeList}\n🔑 Your key has been saved to .env and is ready to use!`,
+        { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
+      );
+      updatePinnedTokenStatus(chatId, true).catch(() => { });
+    } else if (testRes.quotaHit) {
+      OPENROUTER_API_KEY = tempKey;
+      updateEnvFile('OPENROUTER_API_KEY', tempKey);
+      await bot.sendMessage(chatId,
+        `⚠️ <b>OpenRouter Key Saved (Rate Limited)</b>\n\nYour key is valid, but free models are temporarily busy upstream. Key is saved!`,
+        { parse_mode: 'HTML', reply_markup: getMainKeyboard(chatId) }
+      );
+      updatePinnedTokenStatus(chatId, true).catch(() => { });
+    } else {
+      await bot.sendMessage(chatId,
+        `❌ <b>OpenRouter Key Invalid</b>\n\nReason: ${escapeHTML(testRes.error || 'Unknown Error')}\n\n💡 Get a free key at <a href="https://openrouter.ai/keys">openrouter.ai/keys</a>`,
+        { parse_mode: 'HTML' }
+      );
     }
     topicInput.delete(chatId);
     return;

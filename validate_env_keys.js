@@ -18,6 +18,7 @@
 const fs    = require('fs');
 const path  = require('path');
 const https = require('https');
+const { getOpenRouterFreeModels } = require('./openrouter_free');
 
 const ENV_PATH = path.resolve(__dirname, '.env');
 
@@ -254,13 +255,7 @@ async function validateGroq(key) {
 
 /** Validate OpenRouter API Key */
 async function validateOpenRouter(key) {
-  const freeModels = [
-    'google/gemma-2-9b-it:free',
-    'qwen/qwen-2.5-72b-instruct:free',
-    'meta-llama/llama-3.1-8b-instruct:free',
-    'mistralai/mistral-7b-instruct:free',
-    'deepseek/deepseek-r1:free'
-  ];
+  const freeModels = (await getOpenRouterFreeModels()).slice(0, 6);
 
   let lastErr = null;
   let quotaHit = false;
@@ -294,7 +289,7 @@ async function validateOpenRouter(key) {
         continue;
       }
 
-      if (res.status === 401 || msg.toLowerCase().includes('invalid api key')) {
+      if (res.status === 401 || msg.toLowerCase().includes('invalid api key') || msg.toLowerCase().includes('user not found')) {
         return { valid: false, detail: `Invalid API key: ${msg}` };
       }
 
