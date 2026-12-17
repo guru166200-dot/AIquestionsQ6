@@ -447,9 +447,9 @@ function buildQuestionsHtml({
     return cardHtml;
   }).join('');
 
-  const isQuantDoc = /quant|math|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration/i.test(`${subject || ''} ${topic || ''}`);
+  const isQuantDoc = /\b(?:quant|quants|quantitative|math|maths|mathematics|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration|profit|discount|percentage|ratio|alligation|simple\s+interest|compound\s+interest|speed|boats?|trains?|number\s+system|simplification)\b/i.test(`${subject || ''} ${topic || ''}`);
   let formulaHtml = '';
-  if (includeFormulaSheet || (isQuantDoc && includeFormulaSheet !== false)) {
+  if (isQuantDoc && includeFormulaSheet !== false) {
     const formulaSheetData = getQuantsFormulaSheet(topic || subject, exam || 'ExamVault');
     const wrapClass = formulaSheetData.isFullMaster || formulaSheetData.sections.length > 2
       ? 'formula-lead-page'
@@ -522,7 +522,7 @@ function buildQuestionsHtml({
     margin: 16mm 13mm 16mm 13mm;
     @top-left {
       content: "EXAMVAULT • ${escapeCssString(rawTitle.slice(0, 48))}";
-      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif;
       font-size: 7.8pt;
       font-weight: 600;
       letter-spacing: 0.3px;
@@ -530,19 +530,19 @@ function buildQuestionsHtml({
     }
     @top-right {
       content: "${escapeCssString(rawExam)} • ${escapeCssString(modeLabel)}";
-      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif;
       font-size: 7.8pt;
       color: #64748b;
     }
     @bottom-left {
       content: "ExamVault AI • ${escapeCssString(rawSubject)}";
-      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif;
       font-size: 8.2pt;
       color: #64748b;
     }
     @bottom-right {
       content: "Page " counter(page) " of " counter(pages);
-      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif;
+      font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif;
       font-size: 8.2pt;
       font-weight: 600;
       color: #334155;
@@ -562,7 +562,7 @@ function buildQuestionsHtml({
   }
 
   body {
-    font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Noto Sans', Arial, sans-serif;
+    font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', 'Noto Sans', Arial, sans-serif;
     font-size: 10pt;
     line-height: 1.52;
     color: #0f172a;
@@ -1583,9 +1583,11 @@ function renderHtmlWithBrowser(browserPath, htmlPath, pdfPath) {
 
 function registerPdfKitFonts(doc, hasTamil = false) {
   const fontCandidates = hasTamil ? [
+    '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
+    '/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf',
+    '/usr/share/fonts/truetype/samyak-fonts/Samyak-Tamil.ttf',
     'C:\\Windows\\Fonts\\Nirmala.ttf',
     'C:\\Windows\\Fonts\\segoeui.ttf',
-    '/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'
   ] : [
@@ -1596,9 +1598,11 @@ function registerPdfKitFonts(doc, hasTamil = false) {
     'C:\\Windows\\Fonts\\arial.ttf'
   ];
   const boldCandidates = hasTamil ? [
+    '/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf',
+    '/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf',
+    '/usr/share/fonts/truetype/samyak-fonts/Samyak-Tamil.ttf',
     'C:\\Windows\\Fonts\\NirmalaB.ttf',
     'C:\\Windows\\Fonts\\segoeuib.ttf',
-    '/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
     '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf'
   ] : [
@@ -2393,8 +2397,8 @@ async function generateCurrentAffairsMonthlyPDF({ monthLabel, digests = [] } = {
 
   const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Current Affairs Monthly — ${escapeHtml(monthLabel)}</title>
   <style>
-    @page { size: A4; margin: 14mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', Arial, sans-serif; font-size: 8pt; color: #64748b; } }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', Arial, sans-serif; }
+    @page { size: A4; margin: 14mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif; font-size: 8pt; color: #64748b; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif; }
     body { color: #0f172a; line-height: 1.48; font-size: 9.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .banner { background: linear-gradient(135deg,#1e1b4b,#0369a1); color: #fff; padding: 15px 18px; border-radius: 9px; margin-bottom: 14px; }
     .banner h1 { font-size: 15pt; margin-top: 3px; }
@@ -2415,11 +2419,13 @@ async function generateCurrentAffairsMonthlyPDF({ monthLabel, digests = [] } = {
     const doc = new PDFDocument({ size: 'A4', margin: 40 });
     const stream = fs.createWriteStream(pdfPath);
     doc.pipe(stream);
-    doc.fontSize(15).text(`Current Affairs Compilation — ${monthLabel}`);
+    const { regularFont, boldFont, hasUnicodeFont } = registerPdfKitFonts(doc, true);
+    const s = (v) => sanitizePdfKitText(v, hasUnicodeFont);
+    doc.font(boldFont).fontSize(15).text(s(`Current Affairs Compilation — ${monthLabel}`));
     doc.moveDown(0.6);
     digests.forEach(d => {
-      doc.fontSize(11).text(d.date);
-      (d.bullets || []).forEach(b => doc.fontSize(9.5).text(`• ${b}`));
+      doc.font(boldFont).fontSize(11).text(s(d.date));
+      (d.bullets || []).forEach(b => doc.font(regularFont).fontSize(9.5).text(s(`• ${b}`)));
       doc.moveDown(0.4);
     });
     doc.end();
@@ -2447,8 +2453,8 @@ async function generateVocabBoosterPDF({ title, medium = 'English', items = [], 
 
   const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>${escapeHtml(title)}</title>
   <style>
-    @page { size: A4; margin: 13mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI','Nirmala UI',Arial,sans-serif; font-size: 8pt; color: #64748b; } }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', Arial, sans-serif; }
+    @page { size: A4; margin: 13mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: 'Segoe UI','Nirmala UI','Noto Sans Tamil','Lohit Tamil',Arial,sans-serif; font-size: 8pt; color: #64748b; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', 'Nirmala UI', 'Noto Sans Tamil', 'Lohit Tamil', Arial, sans-serif; }
     body { color: #0f172a; font-size: 9.4pt; line-height: 1.48; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .banner { background: linear-gradient(135deg,#312e81,#7c3aed); color: #fff; padding: 13px 16px; border-radius: 9px; margin-bottom: 12px; }
     .banner h1 { font-size: 14pt; margin-top: 3px; }
@@ -2471,8 +2477,10 @@ async function generateVocabBoosterPDF({ title, medium = 'English', items = [], 
     const doc = new PDFDocument({ size: 'A4', margin: 40 });
     const stream = fs.createWriteStream(pdfPath);
     doc.pipe(stream);
-    doc.fontSize(14).text(title || 'Daily Booster');
-    (items || []).forEach((it, idx) => doc.fontSize(9.5).text(`${idx + 1}. ${it.term || it.kural} — ${it.meaning}`));
+    const { regularFont, boldFont, hasUnicodeFont } = registerPdfKitFonts(doc, true);
+    const s = (v) => sanitizePdfKitText(v, hasUnicodeFont);
+    doc.font(boldFont).fontSize(14).text(s(title || 'Daily Booster'));
+    (items || []).forEach((it, idx) => doc.font(regularFont).fontSize(9.5).text(s(`${idx + 1}. ${it.term || it.kural || ''} — ${it.meaning || ''}`)));
     doc.end();
     await new Promise((res, rej) => { stream.on('finish', res); stream.on('error', rej); });
   });

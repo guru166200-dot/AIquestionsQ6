@@ -844,13 +844,16 @@ async function sendQuestionsPdfToChat(chatId, payload, mode = 'study', notifyPro
     ).catch(() => null);
   }
 
+  const isQuantPayload = isQuantsSubject(payload.subject)
+    || /\b(?:quant|quants|quantitative|math|maths|mathematics|aptitude|arithmetic|algebra|geometry|trigonometry|mensuration|profit|discount|percentage|ratio|alligation|simple\s+interest|compound\s+interest|speed|boats?|trains?|number\s+system|simplification)\b/i.test(String(payload.topic || payload.title || ''));
+
   let generated = null;
   try {
     generated = await generateQuestionsPDF({
       ...payload,
       mode,
       includeOmr: extraOpts.includeOmr !== undefined ? extraOpts.includeOmr : (mode === 'exam' ? pref.includeOmr : false),
-      includeFormulaSheet: extraOpts.includeFormulaSheet !== undefined ? extraOpts.includeFormulaSheet : pref.includeFormulaSheet
+      includeFormulaSheet: extraOpts.includeFormulaSheet !== undefined ? extraOpts.includeFormulaSheet : (pref.includeFormulaSheet && isQuantPayload)
     });
 
     const modeTitle = mode === 'exam' ? 'Practice Paper (OMR + Answer Key)' : 'Study Guide (With Solutions)';
